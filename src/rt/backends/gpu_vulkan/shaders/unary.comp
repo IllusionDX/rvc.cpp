@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;
+  int op_id;   // 0=ReLU, 1=LeakyReLU, 2=GELU, 3=Sigmoid, 4=Tanh, 5=Scale, 6=Exp, 7=Log, 8=Clamp
+  float p0;
+  float p1;
+} pc;
+
+// Abramowitz & Stegun 7.1.26 erf approximation (max abs err < 1.5e-7)
+float erf_approx(float x) {
+  float s = sign(x);
+  float a = abs(x);
+  float t = 1.0 / (1.0 + 0.3275911 * a);
+  float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t +
+                   0.254829592) *
+                      t * exp(-a * a);
+  return s * y;
+}
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  float x = X[i];
+  float y = x;
+  if (pc.op_id == 0) {
+    y = max(x, 0.0);
+  } else if (pc.op_id == 1) {
+    y = (x > 0.0) ? x : (x * pc.p0);
+  } else if (pc.op_id == 2) {
+    y = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));
+  } else if (pc.op_id == 3) {
+    y = 1.0 / (1.0 + exp(-x));
+  } else if (pc.op_id == 4) {
+    y = tanh(x);
+  } else if (pc.op_id == 5) {
+    y = x * pc.p0;
+  } else if (pc.op_id == 6) {
+    y = exp(x);
+  } else if (pc.op_id == 7) {
+    y = log(x);
+  } else if (pc.op_id == 8) {
+    y = clamp(x, pc.p0, pc.p1);
+  }
+  Y[i] = y;
+}

@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InA { float A[]; };
+layout(std430, binding = 1) readonly buffer InB { float B[]; };
+layout(std430, binding = 2) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;
+  int op_id;      // 0=Add, 1=Sub, 2=Mul, 3=Div
+  int b_div;      // 1 for same-shape; L for [N,C,L] op [N,C,1]
+  int b_mod;      // 0 for no modulo; otherwise wraps index
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  int bi = (pc.b_div > 1) ? (i / pc.b_div) : i;
+  if (pc.b_mod > 0) bi = bi % pc.b_mod;
+  float a = A[i];
+  float b = B[bi];
+  float y = a;
+  if (pc.op_id == 0) y = a + b;
+  else if (pc.op_id == 1) y = a - b;
+  else if (pc.op_id == 2) y = a * b;
+  else if (pc.op_id == 3) y = a / b;
+  Y[i] = y;
+}

@@ -25,6 +25,15 @@ class Backend {
   virtual const char* name() const = 0;
   virtual bool SupportsOp(OpType op) const = 0;
   virtual bool ExecuteOp(Tensor& out) = 0;
+
+  // Optional whole-graph execution hook (enables GPU command-buffer batching & VRAM arenas).
+  virtual bool ExecuteGraph(const std::vector<Tensor*>& topo_nodes) {
+    for (Tensor* node : topo_nodes) {
+      if (!node || node->op == OpType::None || IsViewOp(node->op)) continue;
+      if (!ExecuteOp(*node)) return false;
+    }
+    return true;
+  }
 };
 
 // Creates a backend instance by kind (falls back to CpuRef if requested is unavailable).
