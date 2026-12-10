@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-10
+
+### Added
+- **Native NVIDIA CUDA GPU backend** (`src/rt/backends/gpu_cuda/`) loaded dynamically at runtime via CUDA Driver API (`nvcuda`), NVRTC (`nvrtc`), and cuBLAS (`cublas`), with zero build-time `nvcc` dependency, 1:1 VRAM activation arena, async `CUstream` execution, and full numerical parity against `cpu_ref` (`max_abs_err <= 7.63e-6`).
+- **Automatic HuggingFace base model download & caching** (`src/io/model_hub.{h,cpp}`) using native WinHTTP on Windows and `curl` on POSIX, making `--hubert` and `--rmvpe` optional in `rvc-cli`, with `--cache-dir` and `--no-download` controls.
+- **Additional RVC WebUI CLI options** in `rvc-cli`: `--filter-radius`, `--backend` (`auto`, `cuda`, `vulkan`, `cpu_avx2`, `cpu_neon`, `cpu_ref`), `--threads`, `--seed`, and `--out-sr`.
+
 ## [0.3.1] - 2026-12-10
 
 ### Added
