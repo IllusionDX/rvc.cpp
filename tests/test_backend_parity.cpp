@@ -143,7 +143,14 @@ void RunBackendSuite(BackendKind kind) {
 }  // namespace
 
 int main() {
-  RunBackendSuite(BackendKind::Auto);
+#if defined(__aarch64__) || defined(__ARM_NEON) || defined(_M_ARM64)
+  RunBackendSuite(BackendKind::CpuNeon);
+#else
+  RunBackendSuite(BackendKind::CpuAvx2);
+#endif
+#ifdef RVC_WITH_VULKAN
+  RunBackendSuite(BackendKind::Vulkan);
+#endif
 
   if (g_failures == 0) {
     std::printf("test_backend_parity: ALL PASSED\n");

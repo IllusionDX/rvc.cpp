@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) readonly buffer InW { float W[]; };
+layout(std430, binding = 2) readonly buffer InB { float B[]; };
+layout(std430, binding = 3) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int N;
+  int Cin;
+  int Lin;
+  int Cout;
+  int K;
+  int Lout;
+  int stride;
+  int pad;
+  int dil;
+  int groups;
+  int has_bias;
+} pc;
+
+void main() {
+  int l = int(gl_GlobalInvocationID.x);
+  int c_out = int(gl_GlobalInvocationID.y);
+  int n = int(gl_GlobalInvocationID.z);
+  if (l >= pc.Lout || c_out >= pc.Cout || n >= pc.N) return;
+
+  int cin_per_g = pc.Cin / pc.groups;
+  int cout_per_g = pc.Cout / pc.groups;
+  int g = c_out / cout_per_g;
+
+  float acc = (pc.has_bias != 0) ? B[c_out] : 0.0;
+  int in_batch = n * pc.Cin * pc.Lin;
+  int w_base = c_out * cin_per_g * pc.K;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    int in_ch = in_batch + (g * cin_per_g + ci) * pc.Lin;
+    int w_ch = w_base + ci * pc.K;
+    for (int k = 0; k < pc.K; ++k) {
+      int il = l * pc.stride - pc.pad + k * pc.dil;
+      if (il >= 0 && il < pc.Lin) {
+        acc += X[in_ch + il] * W[w_ch + k];
+      }
+    }
+  }
+
+  Y[(n * pc.Cout + c_out) * pc.Lout + l] = acc;
+}

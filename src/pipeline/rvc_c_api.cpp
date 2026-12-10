@@ -152,7 +152,8 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
 
   const bool cast_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef ||
                          ctx->backend->kind() == rvc::rt::BackendKind::CpuAvx2 ||
-                         ctx->backend->kind() == rvc::rt::BackendKind::CpuNeon);
+                         ctx->backend->kind() == rvc::rt::BackendKind::CpuNeon ||
+                         ctx->backend->kind() == rvc::rt::BackendKind::Vulkan);
   std::string err;
 
   if (cfg->hubert_path && cfg->hubert_path[0] != '\0') {

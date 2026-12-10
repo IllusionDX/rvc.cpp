@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) readonly buffer InW { float W[]; };
+layout(std430, binding = 2) readonly buffer InB { float B[]; };
+layout(std430, binding = 3) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int N;
+  int Cin;
+  int Hin;
+  int Win;
+  int Cout;
+  int KH;
+  int KW;
+  int Hout;
+  int Wout;
+  int sh;
+  int sw;
+  int ph;
+  int pw;
+  int dh;
+  int dw;
+  int groups;
+  int has_bias;
+} pc;
+
+void main() {
+  int ow = int(gl_GlobalInvocationID.x);
+  int oh = int(gl_GlobalInvocationID.y);
+  int nc = int(gl_GlobalInvocationID.z);
+  if (ow >= pc.Wout || oh >= pc.Hout || nc >= pc.N * pc.Cout) return;
+
+  int n = nc / pc.Cout;
+  int c_out = nc % pc.Cout;
+  int cin_per_g = pc.Cin / pc.groups;
+  int cout_per_g = pc.Cout / pc.groups;
+  int g = c_out / cout_per_g;
+  int co = c_out % cout_per_g;
+
+  float acc = (pc.has_bias != 0) ? B[c_out] : 0.0;
+  int in_hw = pc.Hin * pc.Win;
+  int w_khkw = pc.KH * pc.KW;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    int c_in = g * cin_per_g + ci;
+    int in_ch = (n * pc.Cin + c_in) * in_hw;
+    int w_ch = (c_in * cout_per_g + co) * w_khkw;
+    for (int kh = 0; kh < pc.KH; ++kh) {
+      int num_h = oh + pc.ph - kh * pc.dh;
+      if (num_h < 0 || (num_h % pc.sh) != 0) continue;
+      int ih = num_h / pc.sh;
+      if (ih >= pc.Hin) continue;
+      for (int kw = 0; kw < pc.KW; ++kw) {
+        int num_w = ow + pc.pw - kw * pc.dw;
+        if (num_w < 0 || (num_w % pc.sw) != 0) continue;
+        int iw = num_w / pc.sw;
+        if (iw >= pc.Win) continue;
+        acc += X[in_ch + ih * pc.Win + iw] * W[w_ch + kh * pc.KW + kw];
+      }
+    }
+  }
+
+  Y[nc * pc.Hout * pc.Wout + oh * pc.Wout + ow] = acc;
+}

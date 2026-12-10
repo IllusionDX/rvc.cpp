@@ -15,6 +15,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(RVC_WITH_FAISS "Build FAISS-backed retrieval" ON)
+option(RVC_WITH_VULKAN "Build Vulkan Compute backend when Vulkan SDK + glslc are available" ON)
 option(RVC_BUILD_TESTS "Build unit tests" ON)
 
 include(cmake/Dependencies.cmake)
@@ -43,6 +44,59 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
   else()
     set_source_files_properties(src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
       PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  endif()
+endif()
+
+if(RVC_WITH_VULKAN)
+  find_package(Vulkan QUIET)
+  find_program(RVC_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
+  if(Vulkan_FOUND AND RVC_GLSLC)
+    message(STATUS "rvc: Vulkan SDK + glslc found, enabling Vulkan Compute backend")
+    set(RVC_VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/rt/backends/gpu_vulkan/shaders")
+    set(RVC_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/vk_shaders")
+    file(MAKE_DIRECTORY "${RVC_VK_GEN_DIR}")
+
+    set(RVC_VK_SHADERS
+      "linear:kLinearSpv"
+      "matmul:kMatmulSpv"
+      "conv1d:kConv1dSpv"
+      "conv_transpose1d:kConvTranspose1dSpv"
+      "conv2d:kConv2dSpv"
+      "conv_transpose2d:kConvTranspose2dSpv"
+    )
+    set(RVC_VK_GEN_HEADERS "")
+    foreach(ITEM ${RVC_VK_SHADERS})
+      string(REPLACE ":" ";" PARTS "${ITEM}")
+      list(GET PARTS 0 NAME)
+      list(GET PARTS 1 SYM)
+      set(SRC_GLSL "${RVC_VK_SHADER_DIR}/${NAME}.comp")
+      set(OUT_SPV "${RVC_VK_GEN_DIR}/${NAME}.spv")
+      set(OUT_HDR "${RVC_VK_GEN_DIR}/${NAME}_spv.h")
+      add_custom_command(
+        OUTPUT "${OUT_SPV}"
+        COMMAND "${RVC_GLSLC}" -O "${SRC_GLSL}" -o "${OUT_SPV}"
+        DEPENDS "${SRC_GLSL}"
+        COMMENT "Compiling Vulkan shader ${NAME}.comp"
+      )
+      add_custom_command(
+        OUTPUT "${OUT_HDR}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT="${OUT_SPV}" -DOUTPUT="${OUT_HDR}" -DSYM=${SYM}
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+        DEPENDS "${OUT_SPV}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedSpv.cmake"
+        COMMENT "Embedding SPIR-V header ${NAME}_spv.h"
+      )
+      list(APPEND RVC_VK_GEN_HEADERS "${OUT_HDR}")
+    endforeach()
+
+    target_sources(rvc_rt PRIVATE
+      src/rt/backends/gpu_vulkan/vulkan_backend.cpp
+      ${RVC_VK_GEN_HEADERS}
+    )
+    target_include_directories(rvc_rt PRIVATE "${RVC_VK_GEN_DIR}")
+    target_link_libraries(rvc_rt PUBLIC Vulkan::Vulkan)
+    target_compile_definitions(rvc_rt PUBLIC RVC_WITH_VULKAN=1)
+  else()
+    message(STATUS "rvc: Vulkan SDK or glslc not found; building without Vulkan Compute backend")
   endif()
 endif()
 
