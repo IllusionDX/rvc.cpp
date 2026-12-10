@@ -10,6 +10,10 @@ add_executable(test_rt_ops test_rt_ops.cpp)
 target_link_libraries(test_rt_ops PRIVATE rvc_rt)
 add_test(NAME rt_ops COMMAND test_rt_ops)
 
+add_executable(test_backend_parity test_backend_parity.cpp)
+target_link_libraries(test_backend_parity PRIVATE rvc_rt)
+add_test(NAME backend_parity COMMAND test_backend_parity)
+
 add_executable(test_pth_loader test_pth_loader.cpp)
 target_link_libraries(test_pth_loader PRIVATE rvc_io rvc_core)
 target_compile_definitions(test_pth_loader PRIVATE

@@ -26,8 +26,24 @@ add_library(rvc_rt
   src/rt/graph.cpp
   src/rt/backend.cpp
   src/rt/backends/cpu_ref/cpu_ref_backend.cpp
+  src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
 )
 target_include_directories(rvc_rt PUBLIC src)
+
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(rvc_rt PUBLIC OpenMP::OpenMP_CXX)
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  if(MSVC)
+    set_source_files_properties(src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
+      PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
+      PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  endif()
+endif()
 
 # Layer 1.5: Native PyTorch .pth loader (ZIP + minimal Pickle VM, no Python/torch).
 add_library(rvc_io
