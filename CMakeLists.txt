@@ -1,0 +1,84 @@
+cmake_minimum_required(VERSION 3.20)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" RVC_VERSION_RAW)
+string(STRIP "${RVC_VERSION_RAW}" RVC_VERSION_STRING)
+project(rvc VERSION ${RVC_VERSION_STRING} LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+option(RVC_WITH_FAISS "Build FAISS-backed retrieval" ON)
+option(RVC_BUILD_TESTS "Build unit tests" ON)
+
+include(cmake/Dependencies.cmake)
+
+# Layer 1: Tensor, compute graph, memory arena, and pluggable backends (model-agnostic).
+add_library(rvc_rt
+  src/rt/tensor.cpp
+  src/rt/allocator.cpp
+  src/rt/graph.cpp
+  src/rt/backend.cpp
+  src/rt/backends/cpu_ref/cpu_ref_backend.cpp
+)
+target_include_directories(rvc_rt PUBLIC src)
+
+# Layer 1.5: Native PyTorch .pth loader (ZIP + minimal Pickle VM, no Python/torch).
+add_library(rvc_io
+  src/io/zip_reader.cpp
+  src/io/pickle_vm.cpp
+  src/io/pth_loader.cpp
+)
+target_include_directories(rvc_io PUBLIC src)
+target_link_libraries(rvc_io PUBLIC rvc_rt)
+
+# Layer 2: DSP, FAISS retrieval, RVC models, pipeline, and stable C API.
+add_library(rvc_core
+  src/core/wav.cpp
+  src/core/resampler.cpp
+  src/core/stft.cpp
+  src/dsp/f0.cpp
+  src/model/rvc_models.cpp
+  src/model/retrieval_index.cpp
+  src/pipeline/offline_pipeline.cpp
+  src/pipeline/rvc_c_api.cpp
+)
+target_include_directories(rvc_core PUBLIC include src)
+target_link_libraries(rvc_core PUBLIC rvc_rt rvc_io)
+target_compile_definitions(rvc_core PRIVATE
+  RVC_BUILD_VERSION_STRING="${PROJECT_VERSION}"
+  RVC_BUILD_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+  RVC_BUILD_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+  RVC_BUILD_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+)
+set_target_properties(rvc_core PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
+
+if(RVC_WITH_FAISS AND TARGET faiss)
+  message(STATUS "rvc: FAISS found, enabling feature retrieval")
+  target_link_libraries(rvc_core PUBLIC faiss)
+  target_compile_definitions(rvc_core PUBLIC RVC_WITH_FAISS=1)
+endif()
+
+add_executable(rvc_cli src/app/cli_offline.cpp)
+target_link_libraries(rvc_cli PRIVATE rvc_core)
+
+# Ship the OpenBLAS runtime next to the executables on Windows.
+if(RVC_WITH_FAISS AND TARGET faiss AND WIN32)
+  add_custom_command(TARGET rvc_cli POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:rvc_cli>")
+endif()
+
+if(RVC_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

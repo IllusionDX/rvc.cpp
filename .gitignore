@@ -1,0 +1,23 @@
+build*/
+out/
+cmake-build-*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Large generated assets (models, indices, converted graphs)
+/models/
+/assets/
+/tools/convert/out/
+
+# Downloaded prebuilt OpenBLAS (tools/fetch_openblas.py)
+/third_party/openblas/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

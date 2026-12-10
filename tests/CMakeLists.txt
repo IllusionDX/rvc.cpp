@@ -1,0 +1,32 @@
+add_executable(test_f0 test_f0.cpp)
+target_link_libraries(test_f0 PRIVATE rvc_core)
+add_test(NAME f0 COMMAND test_f0)
+
+add_executable(test_resampler test_resampler.cpp)
+target_link_libraries(test_resampler PRIVATE rvc_core)
+add_test(NAME resampler COMMAND test_resampler)
+
+add_executable(test_rt_ops test_rt_ops.cpp)
+target_link_libraries(test_rt_ops PRIVATE rvc_rt)
+add_test(NAME rt_ops COMMAND test_rt_ops)
+
+add_executable(test_pth_loader test_pth_loader.cpp)
+target_link_libraries(test_pth_loader PRIVATE rvc_io rvc_core)
+target_compile_definitions(test_pth_loader PRIVATE
+  RVC_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+)
+add_test(NAME pth_loader COMMAND test_pth_loader)
+
+if(RVC_WITH_FAISS AND TARGET faiss)
+  add_executable(test_retrieval test_retrieval.cpp)
+  target_link_libraries(test_retrieval PRIVATE rvc_core)
+  add_test(NAME retrieval COMMAND test_retrieval)
+  if(WIN32)
+    add_custom_command(TARGET test_retrieval POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_retrieval>")
+    add_custom_command(TARGET test_pth_loader POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_pth_loader>")
+  endif()
+endif()
