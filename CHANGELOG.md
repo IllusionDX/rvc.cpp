@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-10
+
+### Added
+- **Real-time streaming engine** (`src/pipeline/stream_engine.{h,cpp}`) wired into `rvc_stream_*` C API with 20 ms master frame alignment (16 kHz ↔ 32/40/48 kHz), sliding `past_context` + `lookahead`, stateful fractional-phase resampling, SOLA phase-aligned Hann crossfade, and lock-free SPSC `RingBuffer`.
+- **RVC v2 audio quality parity DSP** (`src/dsp/audio_post.{h,cpp}`): zero-phase 5th-order 48 Hz Butterworth high-pass filter, voiceless consonant `protect` blending (default `0.33`), and `rms_mix_rate` volume envelope matching (default `0.25`), plus `--protect` and `--rms-mix` flags in `rvc-cli`.
+
+### Performance
+- **Vulkan Compute VRAM activation arena & batched command buffers** (`Backend::ExecuteGraph`, 256-byte arena alignment, plus `unary.comp`, `binary.comp`, and `batchnorm2d.comp` shaders), eliminating intermediate PCIe round-trips and per-op fence stalls.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
