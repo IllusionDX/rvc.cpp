@@ -17,6 +17,13 @@ target_compile_definitions(test_pth_loader PRIVATE
 )
 add_test(NAME pth_loader COMMAND test_pth_loader)
 
+add_executable(test_hubert test_hubert.cpp)
+target_link_libraries(test_hubert PRIVATE rvc_core)
+target_compile_definitions(test_hubert PRIVATE
+  RVC_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+)
+add_test(NAME hubert COMMAND test_hubert)
+
 if(RVC_WITH_FAISS AND TARGET faiss)
   add_executable(test_retrieval test_retrieval.cpp)
   target_link_libraries(test_retrieval PRIVATE rvc_core)
@@ -28,5 +35,8 @@ if(RVC_WITH_FAISS AND TARGET faiss)
     add_custom_command(TARGET test_pth_loader POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_pth_loader>")
+    add_custom_command(TARGET test_hubert POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_hubert>")
   endif()
 endif()
