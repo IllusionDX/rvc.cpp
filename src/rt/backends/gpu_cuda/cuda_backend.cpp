@@ -1,0 +1,906 @@
+#include "rt/backends/gpu_cuda/cuda_backend.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "rt/backends/cpu_avx2/cpu_avx2_backend.h"
+#include "rt/backends/cpu_neon/cpu_neon_backend.h"
+#include "rt/backends/cpu_ref/cpu_ref_backend.h"
+
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  define RVC_CUDA_PLATFORM 1
+#elif defined(__linux__)
+#  include <dlfcn.h>
+#  define RVC_CUDA_PLATFORM 1
+#endif
+
+namespace rvc::rt {
+
+#ifdef RVC_CUDA_PLATFORM
+
+namespace {
+
+// Minimal CUDA Driver API / NVRTC / cuBLAS ABI definitions (no build-time CUDA headers needed).
+using CUresult = int;
+using CUdevice = int;
+using CUdeviceptr = uint64_t;
+using CUcontext = void*;
+using CUmodule = void*;
+using CUfunction = void*;
+using CUstream = void*;
+using nvrtcResult = int;
+using nvrtcProgram = void*;
+using cublasStatus_t = int;
+using cublasHandle_t = void*;
+
+constexpr CUresult CUDA_SUCCESS = 0;
+constexpr nvrtcResult NVRTC_SUCCESS = 0;
+constexpr cublasStatus_t CUBLAS_STATUS_SUCCESS = 0;
+constexpr int CUBLAS_OP_N = 0;
+constexpr int CUBLAS_OP_T = 1;
+
+#if defined(_WIN32)
+using LibHandle = HMODULE;
+LibHandle OpenLib(const char* name) { return LoadLibraryA(name); }
+void CloseLib(LibHandle h) { if (h) FreeLibrary(h); }
+void* GetSym(LibHandle h, const char* name) {
+  return h ? reinterpret_cast<void*>(GetProcAddress(h, name)) : nullptr;
+}
+#else
+using LibHandle = void*;
+LibHandle OpenLib(const char* name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+void CloseLib(LibHandle h) { if (h) dlclose(h); }
+void* GetSym(LibHandle h, const char* name) { return h ? dlsym(h, name) : nullptr; }
+#endif
+
+LibHandle OpenFirstLib(const std::vector<const char*>& names) {
+  for (const char* n : names) {
+    if (LibHandle h = OpenLib(n)) return h;
+  }
+  return nullptr;
+}
+
+struct CudaApi {
+  LibHandle lib_cuda = nullptr;
+  LibHandle lib_nvrtc = nullptr;
+  LibHandle lib_cublas = nullptr;
+
+  CUresult (*cuInit)(unsigned int) = nullptr;
+  CUresult (*cuDeviceGetCount)(int*) = nullptr;
+  CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+  CUresult (*cuCtxCreate)(CUcontext*, unsigned int, CUdevice) = nullptr;
+  CUresult (*cuCtxDestroy)(CUcontext) = nullptr;
+  CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
+  CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
+  CUresult (*cuStreamDestroy)(CUstream) = nullptr;
+  CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
+  CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;
+  CUresult (*cuMemFree)(CUdeviceptr) = nullptr;
+  CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
+  CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
+  CUresult (*cuModuleLoadData)(CUmodule*, const void*) = nullptr;
+  CUresult (*cuModuleUnload)(CUmodule) = nullptr;
+  CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+  CUresult (*cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                             unsigned, CUstream, void**, void**) = nullptr;
+
+  nvrtcResult (*nvrtcCreateProgram)(nvrtcProgram*, const char*, const char*, int, const char* const*,
+                                    const char* const*) = nullptr;
+  nvrtcResult (*nvrtcCompileProgram)(nvrtcProgram, int, const char* const*) = nullptr;
+  nvrtcResult (*nvrtcGetPTXSize)(nvrtcProgram, size_t*) = nullptr;
+  nvrtcResult (*nvrtcGetPTX)(nvrtcProgram, char*) = nullptr;
+  nvrtcResult (*nvrtcDestroyProgram)(nvrtcProgram*) = nullptr;
+
+  cublasStatus_t (*cublasCreate)(cublasHandle_t*) = nullptr;
+  cublasStatus_t (*cublasDestroy)(cublasHandle_t) = nullptr;
+  cublasStatus_t (*cublasSetStream)(cublasHandle_t, CUstream) = nullptr;
+  cublasStatus_t (*cublasSgemm)(cublasHandle_t, int, int, int, int, int, const float*, const float*,
+                                int, const float*, int, const float*, float*, int) = nullptr;
+  cublasStatus_t (*cublasSgemmStridedBatched)(cublasHandle_t, int, int, int, int, int, const float*,
+                                              const float*, int, long long, const float*, int,
+                                              long long, const float*, float*, int, long long,
+                                              int) = nullptr;
+
+  bool Load() {
+#if defined(_WIN32)
+    lib_cuda = OpenFirstLib({"nvcuda.dll"});
+    lib_nvrtc = OpenFirstLib({"nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc64_110_0.dll"});
+    lib_cublas = OpenFirstLib({"cublas64_12.dll", "cublas64_11.dll"});
+#else
+    lib_cuda = OpenFirstLib({"libcuda.so.1", "libcuda.so"});
+    lib_nvrtc = OpenFirstLib({"libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"});
+    lib_cublas = OpenFirstLib({"libcublas.so.12", "libcublas.so.11", "libcublas.so"});
+#endif
+    if (!lib_cuda || !lib_nvrtc || !lib_cublas) return false;
+
+    auto load_sym = [](LibHandle h, auto& fn, const char* name) -> bool {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetSym(h, name));
+      return fn != nullptr;
+    };
+
+    bool ok = true;
+    ok &= load_sym(lib_cuda, cuInit, "cuInit");
+    ok &= load_sym(lib_cuda, cuDeviceGetCount, "cuDeviceGetCount");
+    ok &= load_sym(lib_cuda, cuDeviceGet, "cuDeviceGet");
+    ok &= load_sym(lib_cuda, cuCtxCreate, "cuCtxCreate_v2");
+    ok &= load_sym(lib_cuda, cuCtxDestroy, "cuCtxDestroy_v2");
+    ok &= load_sym(lib_cuda, cuCtxSetCurrent, "cuCtxSetCurrent");
+    ok &= load_sym(lib_cuda, cuStreamCreate, "cuStreamCreate");
+    ok &= load_sym(lib_cuda, cuStreamDestroy, "cuStreamDestroy_v2");
+    ok &= load_sym(lib_cuda, cuStreamSynchronize, "cuStreamSynchronize");
+    ok &= load_sym(lib_cuda, cuMemAlloc, "cuMemAlloc_v2");
+    ok &= load_sym(lib_cuda, cuMemFree, "cuMemFree_v2");
+    ok &= load_sym(lib_cuda, cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
+    ok &= load_sym(lib_cuda, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
+    ok &= load_sym(lib_cuda, cuModuleLoadData, "cuModuleLoadData");
+    ok &= load_sym(lib_cuda, cuModuleUnload, "cuModuleUnload");
+    ok &= load_sym(lib_cuda, cuModuleGetFunction, "cuModuleGetFunction");
+    ok &= load_sym(lib_cuda, cuLaunchKernel, "cuLaunchKernel");
+
+    ok &= load_sym(lib_nvrtc, nvrtcCreateProgram, "nvrtcCreateProgram");
+    ok &= load_sym(lib_nvrtc, nvrtcCompileProgram, "nvrtcCompileProgram");
+    ok &= load_sym(lib_nvrtc, nvrtcGetPTXSize, "nvrtcGetPTXSize");
+    ok &= load_sym(lib_nvrtc, nvrtcGetPTX, "nvrtcGetPTX");
+    ok &= load_sym(lib_nvrtc, nvrtcDestroyProgram, "nvrtcDestroyProgram");
+
+    ok &= load_sym(lib_cublas, cublasCreate, "cublasCreate_v2");
+    ok &= load_sym(lib_cublas, cublasDestroy, "cublasDestroy_v2");
+    ok &= load_sym(lib_cublas, cublasSetStream, "cublasSetStream_v2");
+    ok &= load_sym(lib_cublas, cublasSgemm, "cublasSgemm_v2");
+    ok &= load_sym(lib_cublas, cublasSgemmStridedBatched, "cublasSgemmStridedBatched");
+    return ok;
+  }
+
+  void Unload() {
+    CloseLib(lib_cublas);
+    CloseLib(lib_nvrtc);
+    CloseLib(lib_cuda);
+    lib_cublas = lib_nvrtc = lib_cuda = nullptr;
+  }
+};
+
+static const char* kCudaKernelsSrc = R"CUDA(
+extern "C" {
+
+__global__ void add_bias_2d(float* Y, const float* B, int M, int N) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= M * N) return;
+  Y[idx] += B[idx % N];
+}
+
+__global__ void conv1d_kernel(const float* X, const float* W, const float* B, float* Y,
+                              int N, int Cin, int Lin, int Cout, int K, int Lout,
+                              int stride, int pad, int dil, int groups, int has_bias) {
+  int l = blockIdx.x * blockDim.x + threadIdx.x;
+  int c_out = blockIdx.y * blockDim.y + threadIdx.y;
+  int n = blockIdx.z;
+  if (l >= Lout || c_out >= Cout || n >= N) return;
+
+  int cin_per_g = Cin / groups;
+  int cout_per_g = Cout / groups;
+  int g = c_out / cout_per_g;
+  float acc = has_bias ? B[c_out] : 0.0f;
+  int in_batch = n * Cin * Lin;
+  int w_base = c_out * cin_per_g * K;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    const float* in_ch = X + in_batch + (g * cin_per_g + ci) * Lin;
+    const float* w_ch = W + w_base + ci * K;
+    for (int k = 0; k < K; ++k) {
+      int il = l * stride - pad + k * dil;
+      if (il >= 0 && il < Lin) acc = fmaf(in_ch[il], w_ch[k], acc);
+    }
+  }
+  Y[(n * Cout + c_out) * Lout + l] = acc;
+}
+
+__global__ void conv_transpose1d_kernel(const float* X, const float* W, const float* B, float* Y,
+                                        int N, int Cin, int Lin, int Cout, int K, int Lout,
+                                        int stride, int pad, int dil, int groups, int has_bias) {
+  int ol = blockIdx.x * blockDim.x + threadIdx.x;
+  int c_out = blockIdx.y * blockDim.y + threadIdx.y;
+  int n = blockIdx.z;
+  if (ol >= Lout || c_out >= Cout || n >= N) return;
+
+  int cin_per_g = Cin / groups;
+  int cout_per_g = Cout / groups;
+  int g = c_out / cout_per_g;
+  int co = c_out % cout_per_g;
+  float acc = has_bias ? B[c_out] : 0.0f;
+  int in_batch = n * Cin * Lin;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    int c_in = g * cin_per_g + ci;
+    const float* in_ch = X + in_batch + c_in * Lin;
+    const float* w_ch = W + (c_in * cout_per_g + co) * K;
+    for (int k = 0; k < K; ++k) {
+      int num = ol + pad - k * dil;
+      if (num >= 0 && (num % stride) == 0) {
+        int il = num / stride;
+        if (il < Lin) acc = fmaf(in_ch[il], w_ch[k], acc);
+      }
+    }
+  }
+  Y[(n * Cout + c_out) * Lout + ol] = acc;
+}
+
+__global__ void conv2d_kernel(const float* X, const float* W, const float* B, float* Y,
+                              int N, int Cin, int Hin, int Win, int Cout, int KH, int KW,
+                              int Hout, int Wout, int sh, int sw, int ph, int pw,
+                              int dh, int dw, int groups, int has_bias) {
+  int ow = blockIdx.x * blockDim.x + threadIdx.x;
+  int oh = blockIdx.y * blockDim.y + threadIdx.y;
+  int nc = blockIdx.z;
+  if (ow >= Wout || oh >= Hout || nc >= N * Cout) return;
+
+  int n = nc / Cout;
+  int c_out = nc % Cout;
+  int cin_per_g = Cin / groups;
+  int cout_per_g = Cout / groups;
+  int g = c_out / cout_per_g;
+  float acc = has_bias ? B[c_out] : 0.0f;
+  int in_hw = Hin * Win;
+  int w_khkw = KH * KW;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    const float* in_ch = X + (n * Cin + g * cin_per_g + ci) * in_hw;
+    const float* w_ch = W + (c_out * cin_per_g + ci) * w_khkw;
+    for (int kh = 0; kh < KH; ++kh) {
+      int ih = oh * sh - ph + kh * dh;
+      if (ih < 0 || ih >= Hin) continue;
+      for (int kw = 0; kw < KW; ++kw) {
+        int iw = ow * sw - pw + kw * dw;
+        if (iw < 0 || iw >= Win) continue;
+        acc = fmaf(in_ch[ih * Win + iw], w_ch[kh * KW + kw], acc);
+      }
+    }
+  }
+  Y[nc * Hout * Wout + oh * Wout + ow] = acc;
+}
+
+__global__ void conv_transpose2d_kernel(const float* X, const float* W, const float* B, float* Y,
+                                        int N, int Cin, int Hin, int Win, int Cout, int KH, int KW,
+                                        int Hout, int Wout, int sh, int sw, int ph, int pw,
+                                        int dh, int dw, int groups, int has_bias) {
+  int ow = blockIdx.x * blockDim.x + threadIdx.x;
+  int oh = blockIdx.y * blockDim.y + threadIdx.y;
+  int nc = blockIdx.z;
+  if (ow >= Wout || oh >= Hout || nc >= N * Cout) return;
+
+  int n = nc / Cout;
+  int c_out = nc % Cout;
+  int cin_per_g = Cin / groups;
+  int cout_per_g = Cout / groups;
+  int g = c_out / cout_per_g;
+  int co = c_out % cout_per_g;
+  float acc = has_bias ? B[c_out] : 0.0f;
+  int in_hw = Hin * Win;
+  int w_khkw = KH * KW;
+
+  for (int ci = 0; ci < cin_per_g; ++ci) {
+    int c_in = g * cin_per_g + ci;
+    const float* in_ch = X + (n * Cin + c_in) * in_hw;
+    const float* w_ch = W + (c_in * cout_per_g + co) * w_khkw;
+    for (int kh = 0; kh < KH; ++kh) {
+      int num_h = oh + ph - kh * dh;
+      if (num_h < 0 || (num_h % sh) != 0) continue;
+      int ih = num_h / sh;
+      if (ih >= Hin) continue;
+      for (int kw = 0; kw < KW; ++kw) {
+        int num_w = ow + pw - kw * dw;
+        if (num_w < 0 || (num_w % sw) != 0) continue;
+        int iw = num_w / sw;
+        if (iw >= Win) continue;
+        acc = fmaf(in_ch[ih * Win + iw], w_ch[kh * KW + kw], acc);
+      }
+    }
+  }
+  Y[nc * Hout * Wout + oh * Wout + ow] = acc;
+}
+
+__global__ void batchnorm2d_kernel(const float* X, const float* W, const float* B,
+                                   const float* Mean, const float* Var, float* Y,
+                                   int count, int C, int HW, float eps, int has_w, int has_b) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int c = (i / HW) % C;
+  float m = Mean[c];
+  float v = Var[c];
+  float w = has_w ? W[c] : 1.0f;
+  float b = has_b ? B[c] : 0.0f;
+  Y[i] = (X[i] - m) * (w * rsqrtf(v + eps)) + b;
+}
+
+__global__ void unary_kernel(const float* X, float* Y, int count, int op_id, float p0, float p1) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  float x = X[i];
+  float y = x;
+  if (op_id == 0) y = x > 0.0f ? x : 0.0f;
+  else if (op_id == 1) y = x > 0.0f ? x : x * p0;
+  else if (op_id == 2) y = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+  else if (op_id == 3) y = 1.0f / (1.0f + expf(-x));
+  else if (op_id == 4) y = tanhf(x);
+  else if (op_id == 5) y = x * p0;
+  else if (op_id == 6) y = expf(x);
+  else if (op_id == 7) y = logf(x);
+  else if (op_id == 8) y = fminf(fmaxf(x, p0), p1);
+  Y[i] = y;
+}
+
+__global__ void binary_kernel(const float* A, const float* B, float* Y,
+                              int count, int op_id, int b_div) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int bi = (b_div > 1) ? (i / b_div) : i;
+  float a = A[i];
+  float b = B[bi];
+  float y = a;
+  if (op_id == 0) y = a + b;
+  else if (op_id == 1) y = a - b;
+  else if (op_id == 2) y = a * b;
+  else if (op_id == 3) y = a / b;
+  Y[i] = y;
+}
+
+}
+)CUDA";
+
+bool IsContigF32(const Tensor& t) { return t.dtype == DType::F32 && t.is_contiguous(); }
+
+void CopyToContiguousF32(const Tensor& src, std::vector<float>* dst) {
+  const int64_t total = src.numel();
+  dst->resize(static_cast<size_t>(total));
+  if (IsContigF32(src)) {
+    std::memcpy(dst->data(), src.data_as<float>(), static_cast<size_t>(total) * sizeof(float));
+    return;
+  }
+  const int64_t d0 = src.ndim >= 1 ? src.shape[0] : 1;
+  const int64_t d1 = src.ndim >= 2 ? src.shape[1] : 1;
+  const int64_t d2 = src.ndim >= 3 ? src.shape[2] : 1;
+  const int64_t d3 = src.ndim >= 4 ? src.shape[3] : 1;
+  size_t idx = 0;
+  for (int64_t i0 = 0; i0 < d0; ++i0)
+    for (int64_t i1 = 0; i1 < d1; ++i1)
+      for (int64_t i2 = 0; i2 < d2; ++i2)
+        for (int64_t i3 = 0; i3 < d3; ++i3) (*dst)[idx++] = src.ReadF32At(i0, i1, i2, i3);
+}
+
+const Tensor* TraceRoot(const Tensor* t) {
+  while (t && IsViewOp(t->op) && !t->inputs.empty()) t = t->inputs[0];
+  return t;
+}
+
+unsigned DivUp(unsigned a, unsigned b) { return (a + b - 1) / b; }
+
+int UnaryOpId(OpType op) {
+  switch (op) {
+    case OpType::ReLU: return 0;
+    case OpType::LeakyReLU: return 1;
+    case OpType::GELU: return 2;
+    case OpType::Sigmoid: return 3;
+    case OpType::Tanh: return 4;
+    case OpType::Scale: return 5;
+    case OpType::Exp: return 6;
+    case OpType::Log: return 7;
+    case OpType::Clamp: return 8;
+    default: return -1;
+  }
+}
+
+int BinaryOpId(OpType op) {
+  switch (op) {
+    case OpType::Add: return 0;
+    case OpType::Sub: return 1;
+    case OpType::Mul: return 2;
+    case OpType::Div: return 3;
+    default: return -1;
+  }
+}
+
+bool MatchBinaryBroadcast(const Tensor& a, const Tensor& b, int* b_div) {
+  if (!IsContigF32(a) || !IsContigF32(b) || a.ndim != b.ndim) return false;
+  bool same = true;
+  for (int d = 0; d < a.ndim; ++d) {
+    if (a.shape[d] != b.shape[d]) {
+      same = false;
+      break;
+    }
+  }
+  if (same) {
+    *b_div = 1;
+    return true;
+  }
+  if (a.ndim == 3 && a.shape[0] == b.shape[0] && a.shape[1] == b.shape[1] && b.shape[2] == 1) {
+    *b_div = static_cast<int>(a.shape[2]);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+struct CudaBackend::Impl {
+  bool ready = false;
+  CudaApi api;
+  CUcontext ctx = nullptr;
+  CUstream stream = nullptr;
+  CUmodule mod = nullptr;
+  cublasHandle_t cublas = nullptr;
+
+  CUfunction fn_add_bias = nullptr;
+  CUfunction fn_conv1d = nullptr;
+  CUfunction fn_conv_t1d = nullptr;
+  CUfunction fn_conv2d = nullptr;
+  CUfunction fn_conv_t2d = nullptr;
+  CUfunction fn_bn2d = nullptr;
+  CUfunction fn_unary = nullptr;
+  CUfunction fn_binary = nullptr;
+
+  CUdeviceptr dev_arena = 0;
+  size_t dev_arena_bytes = 0;
+  CUdeviceptr dev_scratch = 0;
+  size_t dev_scratch_bytes = 0;
+  size_t scratch_cursor = 0;
+  std::unordered_map<const Storage*, CUdeviceptr> param_cache;
+
+  std::unique_ptr<Backend> fallback;
+
+  Impl() {
+    if (CpuAvx2Backend::IsAvailable()) fallback = std::make_unique<CpuAvx2Backend>();
+    else if (CpuNeonBackend::IsAvailable()) fallback = std::make_unique<CpuNeonBackend>();
+    else fallback = std::make_unique<CpuRefBackend>();
+    ready = Init();
+  }
+
+  ~Impl() { Shutdown(); }
+
+  bool Init() {
+    if (!api.Load()) return false;
+    if (api.cuInit(0) != CUDA_SUCCESS) return false;
+    int count = 0;
+    if (api.cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0) return false;
+    CUdevice dev = 0;
+    if (api.cuDeviceGet(&dev, 0) != CUDA_SUCCESS) return false;
+    if (api.cuCtxCreate(&ctx, 0, dev) != CUDA_SUCCESS) return false;
+    if (api.cuStreamCreate(&stream, 0) != CUDA_SUCCESS) return false;
+    if (api.cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) return false;
+    api.cublasSetStream(cublas, stream);
+
+    // Compile embedded CUDA C++ kernels to PTX via NVRTC
+    nvrtcProgram prog = nullptr;
+    if (api.nvrtcCreateProgram(&prog, kCudaKernelsSrc, "rvc_kernels.cu", 0, nullptr, nullptr) !=
+        NVRTC_SUCCESS) {
+      return false;
+    }
+    const char* opts[] = {"--use_fast_math"};
+    nvrtcResult cres = api.nvrtcCompileProgram(prog, 1, opts);
+    if (cres != NVRTC_SUCCESS) {
+      api.nvrtcDestroyProgram(&prog);
+      return false;
+    }
+    size_t ptx_sz = 0;
+    api.nvrtcGetPTXSize(prog, &ptx_sz);
+    std::string ptx(ptx_sz, '\0');
+    api.nvrtcGetPTX(prog, ptx.data());
+    api.nvrtcDestroyProgram(&prog);
+
+    if (api.cuModuleLoadData(&mod, ptx.data()) != CUDA_SUCCESS) return false;
+    if (api.cuModuleGetFunction(&fn_add_bias, mod, "add_bias_2d") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_conv1d, mod, "conv1d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_conv_t1d, mod, "conv_transpose1d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_conv2d, mod, "conv2d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_conv_t2d, mod, "conv_transpose2d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_bn2d, mod, "batchnorm2d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_unary, mod, "unary_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_binary, mod, "binary_kernel") != CUDA_SUCCESS) {
+      return false;
+    }
+    return EnsureScratch(16 * 1024 * 1024);
+  }
+
+  void Shutdown() {
+    if (ctx) {
+      api.cuCtxSetCurrent(ctx);
+      if (stream) api.cuStreamSynchronize(stream);
+      for (auto& kv : param_cache) api.cuMemFree(kv.second);
+      param_cache.clear();
+      if (dev_arena) api.cuMemFree(dev_arena);
+      if (dev_scratch) api.cuMemFree(dev_scratch);
+      if (mod) api.cuModuleUnload(mod);
+      if (cublas) api.cublasDestroy(cublas);
+      if (stream) api.cuStreamDestroy(stream);
+      api.cuCtxDestroy(ctx);
+      ctx = nullptr;
+    }
+    api.Unload();
+  }
+
+  bool EnsureArena(size_t nbytes) {
+    if (dev_arena && dev_arena_bytes >= nbytes) return true;
+    if (dev_arena) api.cuMemFree(dev_arena);
+    dev_arena = 0;
+    dev_arena_bytes = std::max<size_t>(nbytes, 16 * 1024 * 1024);
+    return api.cuMemAlloc(&dev_arena, dev_arena_bytes) == CUDA_SUCCESS;
+  }
+
+  bool EnsureScratch(size_t nbytes) {
+    if (dev_scratch && dev_scratch_bytes >= nbytes) return true;
+    if (dev_scratch) api.cuMemFree(dev_scratch);
+    dev_scratch = 0;
+    dev_scratch_bytes = std::max<size_t>(nbytes, 16 * 1024 * 1024);
+    return api.cuMemAlloc(&dev_scratch, dev_scratch_bytes) == CUDA_SUCCESS;
+  }
+
+  CUdeviceptr PrepareInput(const Tensor& t, const Storage* arena_storage,
+                           std::unordered_set<const Tensor*>& gpu_valid) {
+    const size_t nbytes = t.nbytes();
+    if (t.role == TensorRole::Param && t.storage && t.byte_offset == 0 && IsContigF32(t)) {
+      auto it = param_cache.find(t.storage.get());
+      if (it != param_cache.end()) return it->second;
+      CUdeviceptr dp = 0;
+      if (api.cuMemAlloc(&dp, std::max<size_t>(nbytes, 256)) != CUDA_SUCCESS) return 0;
+      if (api.cuMemcpyHtoDAsync(dp, t.data_as<float>(), nbytes, stream) != CUDA_SUCCESS) {
+        api.cuMemFree(dp);
+        return 0;
+      }
+      param_cache[t.storage.get()] = dp;
+      return dp;
+    }
+
+    const bool in_arena = (arena_storage != nullptr && t.storage.get() == arena_storage);
+    const Tensor* root = TraceRoot(&t);
+    if (in_arena && IsContigF32(t) && (gpu_valid.count(&t) || (root && gpu_valid.count(root)))) {
+      return dev_arena + t.byte_offset;
+    }
+
+    if (in_arena && IsContigF32(t)) {
+      CUdeviceptr dp = dev_arena + t.byte_offset;
+      if (api.cuMemcpyHtoDAsync(dp, t.data_as<float>(), nbytes, stream) != CUDA_SUCCESS) return 0;
+      gpu_valid.insert(&t);
+      return dp;
+    }
+
+    const size_t aligned = (nbytes + 255) & ~size_t(255);
+    if (scratch_cursor + aligned > dev_scratch_bytes) {
+      api.cuStreamSynchronize(stream);
+      scratch_cursor = 0;
+      if (!EnsureScratch(aligned)) return 0;
+    }
+    CUdeviceptr dp = dev_scratch + scratch_cursor;
+    scratch_cursor += aligned;
+    if (IsContigF32(t)) {
+      if (api.cuMemcpyHtoDAsync(dp, t.data_as<float>(), nbytes, stream) != CUDA_SUCCESS) return 0;
+    } else {
+      std::vector<float> tmp;
+      CopyToContiguousF32(t, &tmp);
+      // Synchronous wait after uploading temporary stack buffer
+      if (api.cuMemcpyHtoDAsync(dp, tmp.data(), nbytes, stream) != CUDA_SUCCESS) return 0;
+      api.cuStreamSynchronize(stream);
+    }
+    return dp;
+  }
+
+  bool TryRunGpuOp(Tensor& out, const Storage* arena_storage,
+                   std::unordered_set<const Tensor*>& gpu_valid) {
+    if (!IsContigF32(out) || out.storage.get() != arena_storage) return false;
+    CUdeviceptr d_out = dev_arena + out.byte_offset;
+
+    switch (out.op) {
+      case OpType::Linear: {
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = PrepareInput(w, arena_storage, gpu_valid);
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        if (!dx || !dw || (b && !db)) return false;
+
+        const int N = static_cast<int>(w.shape[0]);
+        const int K = static_cast<int>(w.shape[1]);
+        const int M = static_cast<int>(x.numel() / K);
+        const float alpha = 1.0f, beta = 0.0f;
+        // Row-major Y[M,N] = X[M,K] @ W[N,K]^T  <=>  Col-major Y^T[N,M] = W^T[N,K] @ X^T[K,M]
+        if (api.cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                            reinterpret_cast<const float*>(dw), K,
+                            reinterpret_cast<const float*>(dx), K, &beta,
+                            reinterpret_cast<float*>(d_out), N) != CUBLAS_STATUS_SUCCESS) {
+          return false;
+        }
+        if (b) {
+          int m_arg = M, n_arg = N;
+          void* args[] = {&d_out, &db, &m_arg, &n_arg};
+          return api.cuLaunchKernel(fn_add_bias, DivUp(static_cast<unsigned>(M * N), 256), 1, 1,
+                                    256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+        }
+        return true;
+      }
+
+      case OpType::MatMul: {
+        const Tensor& a = *out.inputs[0];
+        const Tensor& b = *out.inputs[1];
+        const int M = static_cast<int>(a.shape[a.ndim - 2]);
+        const int K = static_cast<int>(a.shape[a.ndim - 1]);
+        const int N = static_cast<int>(b.shape[b.ndim - 1]);
+        const int b0 = out.ndim >= 3 ? static_cast<int>(out.shape[0]) : 1;
+        const int b1 = out.ndim >= 4 ? static_cast<int>(out.shape[1]) : 1;
+        const int total_batches = b0 * b1;
+        const int64_t a_batches = a.numel() / (static_cast<int64_t>(M) * K);
+        const int64_t b_batches = b.numel() / (static_cast<int64_t>(K) * N);
+        if ((a_batches != 1 && a_batches != total_batches) ||
+            (b_batches != 1 && b_batches != total_batches)) {
+          return false;
+        }
+        CUdeviceptr da = PrepareInput(a, arena_storage, gpu_valid);
+        CUdeviceptr db = PrepareInput(b, arena_storage, gpu_valid);
+        if (!da || !db) return false;
+
+        const float alpha = 1.0f, beta = 0.0f;
+        const long long sa = (a_batches == 1) ? 0 : static_cast<long long>(M) * K;
+        const long long sb = (b_batches == 1) ? 0 : static_cast<long long>(K) * N;
+        const long long sc = static_cast<long long>(M) * N;
+        return api.cublasSgemmStridedBatched(
+                   cublas, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha,
+                   reinterpret_cast<const float*>(db), N, sb,
+                   reinterpret_cast<const float*>(da), K, sa, &beta,
+                   reinterpret_cast<float*>(d_out), N, sc, total_batches) == CUBLAS_STATUS_SUCCESS;
+      }
+
+      case OpType::Conv1D:
+      case OpType::ConvTranspose1D: {
+        const bool transposed = (out.op == OpType::ConvTranspose1D);
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = PrepareInput(w, arena_storage, gpu_valid);
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        if (!dx || !dw || (b && !db)) return false;
+
+        int N = static_cast<int>(x.shape[0]), Cin = static_cast<int>(x.shape[1]),
+            Lin = static_cast<int>(x.shape[2]), Cout = static_cast<int>(out.shape[1]),
+            K = static_cast<int>(w.shape[2]), Lout = static_cast<int>(out.shape[2]);
+        int stride = out.params.i[0], pad = out.params.i[1];
+        int dil = transposed ? out.params.i[3] : out.params.i[2];
+        int groups = transposed ? out.params.i[4] : out.params.i[3];
+        int has_b = b ? 1 : 0;
+
+        void* args[] = {&dx, &dw, &db, &d_out, &N, &Cin, &Lin, &Cout, &K, &Lout,
+                        &stride, &pad, &dil, &groups, &has_b};
+        return api.cuLaunchKernel(transposed ? fn_conv_t1d : fn_conv1d,
+                                  DivUp(static_cast<unsigned>(Lout), 64),
+                                  DivUp(static_cast<unsigned>(Cout), 4), static_cast<unsigned>(N),
+                                  64, 4, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::Conv2D:
+      case OpType::ConvTranspose2D: {
+        const bool transposed = (out.op == OpType::ConvTranspose2D);
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = PrepareInput(w, arena_storage, gpu_valid);
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        if (!dx || !dw || (b && !db)) return false;
+
+        int N = static_cast<int>(x.shape[0]), Cin = static_cast<int>(x.shape[1]),
+            Hin = static_cast<int>(x.shape[2]), Win = static_cast<int>(x.shape[3]),
+            Cout = static_cast<int>(out.shape[1]), KH = static_cast<int>(w.shape[2]),
+            KW = static_cast<int>(w.shape[3]), Hout = static_cast<int>(out.shape[2]),
+            Wout = static_cast<int>(out.shape[3]);
+        int sh = out.params.i[0], sw = out.params.i[1], ph = out.params.i[2], pw = out.params.i[3];
+        int dh = transposed ? out.params.i[6] : out.params.i[4];
+        int dw_p = transposed ? out.params.i[7] : out.params.i[5];
+        int groups = transposed ? out.params.i[8] : out.params.i[6];
+        int has_b = b ? 1 : 0;
+
+        void* args[] = {&dx, &dw, &db, &d_out, &N, &Cin, &Hin, &Win, &Cout, &KH, &KW,
+                        &Hout, &Wout, &sh, &sw, &ph, &pw, &dh, &dw_p, &groups, &has_b};
+        return api.cuLaunchKernel(transposed ? fn_conv_t2d : fn_conv2d,
+                                  DivUp(static_cast<unsigned>(Wout), 16),
+                                  DivUp(static_cast<unsigned>(Hout), 16),
+                                  static_cast<unsigned>(N * Cout), 16, 16, 1, 0, stream, args,
+                                  nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::BatchNorm2D: {
+        const Tensor& x = *out.inputs[0];
+        const Tensor* w = out.inputs[1];
+        const Tensor* b = out.inputs[2];
+        const Tensor& m = *out.inputs[3];
+        const Tensor& v = *out.inputs[4];
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = w ? PrepareInput(*w, arena_storage, gpu_valid) : 0;
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        CUdeviceptr dm = PrepareInput(m, arena_storage, gpu_valid);
+        CUdeviceptr dv = PrepareInput(v, arena_storage, gpu_valid);
+        if (!dx || !dm || !dv) return false;
+
+        int count = static_cast<int>(out.numel()), C = static_cast<int>(x.shape[1]),
+            HW = static_cast<int>(x.shape[2] * x.shape[3]);
+        float eps = out.params.f[0];
+        int has_w = w ? 1 : 0, has_b = b ? 1 : 0;
+        void* args[] = {&dx, &dw, &db, &dm, &dv, &d_out, &count, &C, &HW, &eps, &has_w, &has_b};
+        return api.cuLaunchKernel(fn_bn2d, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::ReLU:
+      case OpType::LeakyReLU:
+      case OpType::GELU:
+      case OpType::Sigmoid:
+      case OpType::Tanh:
+      case OpType::Scale:
+      case OpType::Exp:
+      case OpType::Log:
+      case OpType::Clamp: {
+        const Tensor& x = *out.inputs[0];
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int count = static_cast<int>(out.numel()), op_id = UnaryOpId(out.op);
+        float p0 = out.params.f[0], p1 = out.params.f[1];
+        void* args[] = {&dx, &d_out, &count, &op_id, &p0, &p1};
+        return api.cuLaunchKernel(fn_unary, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::Add:
+      case OpType::Sub:
+      case OpType::Mul:
+      case OpType::Div: {
+        const Tensor& a = *out.inputs[0];
+        const Tensor& b = *out.inputs[1];
+        int b_div = 1;
+        if (!MatchBinaryBroadcast(a, b, &b_div)) return false;
+        CUdeviceptr da = PrepareInput(a, arena_storage, gpu_valid);
+        CUdeviceptr db = PrepareInput(b, arena_storage, gpu_valid);
+        if (!da || !db) return false;
+        int count = static_cast<int>(out.numel()), op_id = BinaryOpId(out.op);
+        void* args[] = {&da, &db, &d_out, &count, &op_id, &b_div};
+        return api.cuLaunchKernel(fn_binary, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  bool ExecuteGraphCuda(const std::vector<Tensor*>& topo_nodes) {
+    if (!ready || topo_nodes.empty()) {
+      for (Tensor* node : topo_nodes) {
+        if (!node || node->op == OpType::None || IsViewOp(node->op)) continue;
+        if (!fallback->ExecuteOp(*node)) return false;
+      }
+      return true;
+    }
+
+    api.cuCtxSetCurrent(ctx);
+    scratch_cursor = 0;
+
+    const Storage* arena_storage = nullptr;
+    for (const Tensor* node : topo_nodes) {
+      if (node && node->role == TensorRole::Activation && node->op != OpType::None &&
+          !IsViewOp(node->op) && node->storage) {
+        arena_storage = node->storage.get();
+        break;
+      }
+    }
+    if (arena_storage && !EnsureArena(arena_storage->nbytes)) return false;
+
+    std::unordered_set<const Tensor*> gpu_valid;
+    std::unordered_set<const Tensor*> host_valid;
+
+    auto sync_inputs_to_host = [&](const Tensor* node) -> bool {
+      bool queued = false;
+      for (Tensor* in : node->inputs) {
+        if (!in) continue;
+        Tensor* root = const_cast<Tensor*>(TraceRoot(in));
+        if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+            !host_valid.count(root)) {
+          if (api.cuMemcpyDtoHAsync(root->raw_ptr(), dev_arena + root->byte_offset, root->nbytes(),
+                                    stream) != CUDA_SUCCESS) {
+            return false;
+          }
+          host_valid.insert(root);
+          queued = true;
+        }
+      }
+      if (queued && api.cuStreamSynchronize(stream) != CUDA_SUCCESS) return false;
+      return true;
+    };
+
+    for (Tensor* node : topo_nodes) {
+      if (!node || node->op == OpType::None) continue;
+      if (IsViewOp(node->op)) {
+        const Tensor* root = TraceRoot(node);
+        if (root && gpu_valid.count(root) && IsContigF32(*node)) gpu_valid.insert(node);
+        if (root && host_valid.count(root)) host_valid.insert(node);
+        continue;
+      }
+
+      bool has_noncontig_gpu = false;
+      for (Tensor* in : node->inputs) {
+        if (!in) continue;
+        const Tensor* root = TraceRoot(in);
+        if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+            !host_valid.count(root) && !IsContigF32(*in)) {
+          has_noncontig_gpu = true;
+        }
+      }
+      if (has_noncontig_gpu && !sync_inputs_to_host(node)) return false;
+
+      if (TryRunGpuOp(*node, arena_storage, gpu_valid)) {
+        gpu_valid.insert(node);
+        host_valid.erase(node);
+        continue;
+      }
+
+      if (!sync_inputs_to_host(node)) return false;
+      if (!fallback->ExecuteOp(*node)) return false;
+      host_valid.insert(node);
+      gpu_valid.erase(node);
+    }
+
+    Tensor* final_out = topo_nodes.back();
+    if (final_out) {
+      Tensor* root = const_cast<Tensor*>(TraceRoot(final_out));
+      if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+          !host_valid.count(root)) {
+        if (api.cuMemcpyDtoHAsync(root->raw_ptr(), dev_arena + root->byte_offset, root->nbytes(),
+                                  stream) != CUDA_SUCCESS) {
+          return false;
+        }
+      }
+    }
+    return api.cuStreamSynchronize(stream) == CUDA_SUCCESS;
+  }
+};
+
+CudaBackend::CudaBackend() : impl_(std::make_unique<Impl>()) {}
+CudaBackend::~CudaBackend() = default;
+
+bool CudaBackend::IsAvailable() {
+  static int cached = -1;
+  if (cached >= 0) return cached == 1;
+  CudaApi api;
+  bool ok = false;
+  if (api.Load() && api.cuInit(0) == CUDA_SUCCESS) {
+    int count = 0;
+    if (api.cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) ok = true;
+  }
+  api.Unload();
+  cached = ok ? 1 : 0;
+  return ok;
+}
+
+bool CudaBackend::SupportsOp(OpType op) const { return impl_->fallback->SupportsOp(op); }
+bool CudaBackend::ExecuteOp(Tensor& out) { return impl_->ExecuteGraphCuda({&out}); }
+bool CudaBackend::ExecuteGraph(const std::vector<Tensor*>& topo_nodes) {
+  return impl_->ExecuteGraphCuda(topo_nodes);
+}
+
+#else
+
+struct CudaBackend::Impl {};
+CudaBackend::CudaBackend() = default;
+CudaBackend::~CudaBackend() = default;
+bool CudaBackend::IsAvailable() { return false; }
+bool CudaBackend::SupportsOp(OpType) const { return false; }
+bool CudaBackend::ExecuteOp(Tensor&) { return false; }
+bool CudaBackend::ExecuteGraph(const std::vector<Tensor*>&) { return false; }
+
+#endif
+
+}  // namespace rvc::rt

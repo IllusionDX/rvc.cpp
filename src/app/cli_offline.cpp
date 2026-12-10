@@ -20,10 +20,15 @@ void Usage() {
                "  --index-rate <f>     FAISS blend weight 0..1 (default 0.0)\n"
                "  --protect <f>        voiceless consonant protect 0..0.5 (default 0.33)\n"
                "  --rms-mix <f>        RMS envelope mix 0..1 (default 0.25)\n"
+               "  --filter-radius <n>  F0 median filter radius (default 3, 0 = off)\n"
                "  --pitch <f>          pitch shift in semitones (default 0)\n"
                "  --sr <n>             model sample rate: 32000, 40000, 48000 (default 40000)\n"
+               "  --out-sr <n>         optional output WAV sample rate (default = model sr)\n"
                "  --rvc-version <1|2>  RVC architecture version (default 2)\n"
                "  --speaker <n>        speaker id (default 0)\n"
+               "  --backend <name>     auto|ref|avx2|neon|vulkan|cuda (default auto)\n"
+               "  --threads <n>        CPU thread count (default 0 = auto)\n"
+               "  --seed <n>           PRNG seed (default 42)\n"
                "  --noise-scale <f>    latent noise scale (default 0.66666)\n"
                "  --no-f0              disable F0 guidance\n"
                "  --resample-only      skip models, only resample\n"
@@ -64,14 +69,34 @@ int main(int argc, char** argv) {
       opts.protect = std::strtof(value("--protect").c_str(), nullptr);
     } else if (arg == "--rms-mix") {
       opts.rms_mix_rate = std::strtof(value("--rms-mix").c_str(), nullptr);
+    } else if (arg == "--filter-radius") {
+      opts.filter_radius = std::strtof(value("--filter-radius").c_str(), nullptr);
     } else if (arg == "--pitch") {
       opts.pitch_shift = std::strtof(value("--pitch").c_str(), nullptr);
     } else if (arg == "--sr") {
       opts.output_sample_rate = std::atoi(value("--sr").c_str());
+    } else if (arg == "--out-sr") {
+      opts.final_sample_rate = std::atoi(value("--out-sr").c_str());
     } else if (arg == "--rvc-version") {
       opts.version = std::atoi(value("--rvc-version").c_str());
     } else if (arg == "--speaker") {
       opts.speaker_id = std::atoi(value("--speaker").c_str());
+    } else if (arg == "--backend") {
+      const std::string b = value("--backend");
+      if (b == "auto") opts.backend = RVC_BACKEND_AUTO;
+      else if (b == "ref") opts.backend = RVC_BACKEND_CPU_REF;
+      else if (b == "avx2") opts.backend = RVC_BACKEND_CPU_AVX2;
+      else if (b == "neon") opts.backend = RVC_BACKEND_CPU_NEON;
+      else if (b == "vulkan") opts.backend = RVC_BACKEND_VULKAN;
+      else if (b == "cuda") opts.backend = RVC_BACKEND_CUDA;
+      else {
+        RVC_ERROR("unknown backend: %s", b.c_str());
+        return 2;
+      }
+    } else if (arg == "--threads") {
+      opts.num_threads = std::atoi(value("--threads").c_str());
+    } else if (arg == "--seed") {
+      opts.rng_seed = std::strtoull(value("--seed").c_str(), nullptr, 10);
     } else if (arg == "--noise-scale") {
       opts.noise_scale = std::strtof(value("--noise-scale").c_str(), nullptr);
     } else if (arg == "--no-f0") {

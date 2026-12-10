@@ -3,6 +3,7 @@
 #include "rt/backends/cpu_avx2/cpu_avx2_backend.h"
 #include "rt/backends/cpu_neon/cpu_neon_backend.h"
 #include "rt/backends/cpu_ref/cpu_ref_backend.h"
+#include "rt/backends/gpu_cuda/cuda_backend.h"
 
 #ifdef RVC_WITH_VULKAN
 #include "rt/backends/gpu_vulkan/vulkan_backend.h"
@@ -23,6 +24,9 @@ std::unique_ptr<Backend> CreateBestCpuBackend() {
 }
 
 std::unique_ptr<Backend> CreateBestBackend() {
+  if (CudaBackend::IsAvailable()) {
+    return std::make_unique<CudaBackend>();
+  }
 #ifdef RVC_WITH_VULKAN
   if (VulkanBackend::IsAvailable()) {
     return std::make_unique<VulkanBackend>();
@@ -49,6 +53,11 @@ std::unique_ptr<Backend> CreateBackend(BackendKind kind) {
         return std::make_unique<CpuNeonBackend>();
       }
       return std::make_unique<CpuRefBackend>();
+    case BackendKind::Cuda:
+      if (CudaBackend::IsAvailable()) {
+        return std::make_unique<CudaBackend>();
+      }
+      return CreateBestCpuBackend();
     case BackendKind::Vulkan:
 #ifdef RVC_WITH_VULKAN
       if (VulkanBackend::IsAvailable()) {
@@ -58,8 +67,6 @@ std::unique_ptr<Backend> CreateBackend(BackendKind kind) {
       return CreateBestCpuBackend();
     case BackendKind::DirectML:
     case BackendKind::Metal:
-    case BackendKind::Cuda:
-      // Additional GPU backends will be registered after passing numerical parity vs CpuRef.
       return CreateBestBackend();
   }
   return std::make_unique<CpuRefBackend>();
