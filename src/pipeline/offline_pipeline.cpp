@@ -1,5 +1,7 @@
 #include "pipeline/offline_pipeline.h"
 
+#include <cstring>
+
 #include "core/log.h"
 #include "core/resampler.h"
 #include "core/wav.h"
@@ -7,6 +9,40 @@
 #include "rvc.h"
 
 namespace rvc {
+
+namespace {
+
+// Canonical name() of each backend, as returned by rvc_active_backend_name().
+const char* BackendKindLabel(int kind) {
+  switch (static_cast<rvc_backend_kind_t>(kind)) {
+    case RVC_BACKEND_CPU_REF: return "cpu_ref";
+    case RVC_BACKEND_CPU_AVX2: return "cpu_avx2";
+    case RVC_BACKEND_CPU_NEON: return "cpu_neon";
+    case RVC_BACKEND_VULKAN: return "vulkan";
+    case RVC_BACKEND_CUDA: return "cuda";
+    default: return "auto";
+  }
+}
+
+/* One line per backend the CLI accepts: usable cause or reason. */
+void LogBackends() {
+  const rvc_backend_kind_t kinds[] = {RVC_BACKEND_AUTO, RVC_BACKEND_CUDA, RVC_BACKEND_VULKAN,
+                                      RVC_BACKEND_CPU_AVX2, RVC_BACKEND_CPU_NEON,
+                                      RVC_BACKEND_CPU_REF};
+  for (const rvc_backend_kind_t kind : kinds) {
+    char err[1024] = {};
+    const int32_t ok = rvc_backend_available(kind, err, sizeof(err));
+    const char* label =
+        (kind == RVC_BACKEND_AUTO) ? "auto" : BackendKindLabel(static_cast<int>(kind));
+    if (ok) {
+      RVC_INFO("backend %s: available%s%s", label, err[0] ? " -> " : "", err);
+    } else {
+      RVC_INFO("backend %s: unavailable: %s", label, err);
+    }
+  }
+}
+
+}  // namespace
 
 int RunOffline(const OfflineOptions& opts) {
   Audio input;
@@ -63,8 +99,16 @@ int RunOffline(const OfflineOptions& opts) {
   rvc_context_t* ctx = nullptr;
   rvc_status_t st = rvc_create(&cfg, &ctx);
   if (st != RVC_OK) {
-    RVC_ERROR("rvc_create failed: %s", rvc_status_string(st));
+    // Report the reason verbatim: an explicitly requested backend never falls back silently.
+    RVC_ERROR("rvc_create failed: %s (%s)", rvc_status_string(st), rvc_last_error(nullptr));
     return 1;
+  }
+  const char* active_backend = rvc_active_backend_name(ctx);
+  RVC_INFO("backend: %s", (active_backend && active_backend[0]) ? active_backend : "unknown");
+  if (opts.backend != RVC_BACKEND_AUTO && active_backend &&
+      std::strcmp(active_backend, BackendKindLabel(opts.backend)) != 0) {
+    RVC_WARN("requested backend '%s' but '%s' is running", BackendKindLabel(opts.backend),
+             active_backend);
   }
 
   rvc_infer_params_t params;

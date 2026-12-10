@@ -36,7 +36,12 @@ class Backend {
   }
 };
 
-// Creates a backend instance by kind (falls back to CpuRef if requested is unavailable).
-std::unique_ptr<Backend> CreateBackend(BackendKind kind);
+// Creates a backend of the requested kind. An explicit kind either yields that backend or returns
+// null and writes a machine-independent reason to *err. Auto falls back in capability order and
+// leaves the discarded candidates' reasons in *reasons, if non-null. Never silently substitutes
+// a slower backend for an explicitly requested one (the output WAV is labelled by backend).
+const char* BackendKindName(BackendKind kind);
+std::unique_ptr<Backend> CreateBackend(BackendKind kind, std::string* err = nullptr,
+                                       std::string* reasons = nullptr);
 
 }  // namespace rvc::rt

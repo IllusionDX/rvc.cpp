@@ -111,7 +111,7 @@ struct CudaApi {
                                               long long, const float*, float*, int, long long,
                                               int) = nullptr;
 
-  bool Load() {
+  bool Load(std::string* err = nullptr) {
 #if defined(_WIN32)
     lib_cuda = OpenFirstLib({"nvcuda.dll"});
     lib_nvrtc = OpenFirstLib({"nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc64_110_0.dll"});
@@ -121,7 +121,15 @@ struct CudaApi {
     lib_nvrtc = OpenFirstLib({"libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"});
     lib_cublas = OpenFirstLib({"libcublas.so.12", "libcublas.so.11", "libcublas.so"});
 #endif
-    if (!lib_cuda || !lib_nvrtc || !lib_cublas) return false;
+    if (!lib_cuda || !lib_nvrtc || !lib_cublas) {
+      if (err) {
+        *err = "missing CUDA runtime libraries: ";
+        if (!lib_cuda) *err += "driver (nvcuda.dll/libcuda) ";
+        if (!lib_nvrtc) *err += "nvrtc (CUDA toolkit) ";
+        if (!lib_cublas) *err += "cublas (CUDA toolkit)";
+      }
+      return false;
+    }
 
     auto load_sym = [](LibHandle h, auto& fn, const char* name) -> bool {
       fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetSym(h, name));
@@ -871,19 +879,44 @@ struct CudaBackend::Impl {
 CudaBackend::CudaBackend() : impl_(std::make_unique<Impl>()) {}
 CudaBackend::~CudaBackend() = default;
 
-bool CudaBackend::IsAvailable() {
-  static int cached = -1;
-  if (cached >= 0) return cached == 1;
-  CudaApi api;
-  bool ok = false;
-  if (api.Load() && api.cuInit(0) == CUDA_SUCCESS) {
+namespace {
+
+// Cache both the availability verdict and the reason, because a generic "unavailable" fallback
+// must never hide which library or symbol failed to load.
+struct Availability {
+  bool available;
+  std::string reason;
+};
+
+const Availability& CudaAvailability() {
+  static const Availability cached = [] {
+    CudaApi api;
+    std::string reason;
+    if (!api.Load(&reason)) {
+      api.Unload();
+      return Availability{false, std::move(reason)};
+    }
+    CUresult rc = api.cuInit(0);
+    if (rc != CUDA_SUCCESS) {
+      api.Unload();
+      return Availability{false, "cuInit failed with driver error " + std::to_string(rc)};
+    }
     int count = 0;
-    if (api.cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) ok = true;
-  }
-  api.Unload();
-  cached = ok ? 1 : 0;
-  return ok;
+    rc = api.cuDeviceGetCount(&count);
+    api.Unload();
+    if (rc != CUDA_SUCCESS) {
+      return Availability{false, "cuDeviceGetCount failed with driver error " + std::to_string(rc)};
+    }
+    if (count <= 0) return Availability{false, "no CUDA-capable device detected"};
+    return Availability{true, ""};
+  }();
+  return cached;
 }
+
+}  // namespace
+
+bool CudaBackend::IsAvailable() { return CudaAvailability().available; }
+const char* CudaBackend::UnavailableError() { return CudaAvailability().reason.c_str(); }
 
 bool CudaBackend::SupportsOp(OpType op) const { return impl_->fallback->SupportsOp(op); }
 bool CudaBackend::ExecuteOp(Tensor& out) { return impl_->ExecuteGraphCuda({&out}); }
@@ -897,6 +930,9 @@ struct CudaBackend::Impl {};
 CudaBackend::CudaBackend() = default;
 CudaBackend::~CudaBackend() = default;
 bool CudaBackend::IsAvailable() { return false; }
+const char* CudaBackend::UnavailableError() {
+  return "platform not supported by the CUDA backend (Windows x64/Linux only)";
+}
 bool CudaBackend::SupportsOp(OpType) const { return false; }
 bool CudaBackend::ExecuteOp(Tensor&) { return false; }
 bool CudaBackend::ExecuteGraph(const std::vector<Tensor*>&) { return false; }

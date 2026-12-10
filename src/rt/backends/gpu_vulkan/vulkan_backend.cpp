@@ -1037,21 +1037,72 @@ struct VulkanBackend::Impl {
 VulkanBackend::VulkanBackend() : impl_(std::make_unique<Impl>()) {}
 VulkanBackend::~VulkanBackend() = default;
 
-bool VulkanBackend::IsAvailable() {
-  VkApplicationInfo app{};
-  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  app.pApplicationName = "rvc_probe";
-  app.apiVersion = VK_API_VERSION_1_1;
-  VkInstanceCreateInfo ici{};
-  ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-  ici.pApplicationInfo = &app;
-  VkInstance inst = VK_NULL_HANDLE;
-  if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
-  uint32_t count = 0;
-  vkEnumeratePhysicalDevices(inst, &count, nullptr);
-  vkDestroyInstance(inst, nullptr);
-  return count > 0;
+namespace {
+
+struct VulkanAvailability {
+  bool available;
+  std::string reason;
+};
+
+// Probes only what the backend needs at minimum: a Vulkan instance and one physical device with a
+// compute queue. The reason is cached so a failed explicit request can name the actual cause.
+const VulkanAvailability& ProbeVulkan() {
+  static const VulkanAvailability cached = [] {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "rvc_probe";
+    app.apiVersion = VK_API_VERSION_1_1;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    const VkResult created = vkCreateInstance(&ici, nullptr, &inst);
+    if (created != VK_SUCCESS) {
+      return VulkanAvailability{false, "vkCreateInstance failed with VkResult " +
+                                          std::to_string(static_cast<int>(created)) +
+                                          " (no Vulkan loader/driver?)"};
+    }
+    uint32_t count = 0;
+    const VkResult enumerated = vkEnumeratePhysicalDevices(inst, &count, nullptr);
+    if (enumerated != VK_SUCCESS) {
+      vkDestroyInstance(inst, nullptr);
+      return VulkanAvailability{false, "vkEnumeratePhysicalDevices failed with VkResult " +
+                                          std::to_string(static_cast<int>(enumerated))};
+    }
+    if (count == 0) {
+      vkDestroyInstance(inst, nullptr);
+      return VulkanAvailability{false, "no Vulkan physical devices detected"};
+    }
+    std::vector<VkPhysicalDevice> devs(count);
+    vkEnumeratePhysicalDevices(inst, &count, devs.data());
+    bool has_compute = false;
+    for (VkPhysicalDevice d : devs) {
+      if (d == VK_NULL_HANDLE) continue;
+      uint32_t qcount = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(d, &qcount, nullptr);
+      std::vector<VkQueueFamilyProperties> qprops(qcount);
+      vkGetPhysicalDeviceQueueFamilyProperties(d, &qcount, qprops.data());
+      for (const auto& q : qprops) {
+        if (q.queueFlags & VK_QUEUE_COMPUTE_BIT) {
+          has_compute = true;
+          break;
+        }
+      }
+      if (has_compute) break;
+    }
+    vkDestroyInstance(inst, nullptr);
+    if (!has_compute) {
+      return VulkanAvailability{false, "no Vulkan device exposes a compute queue"};
+    }
+    return VulkanAvailability{true, ""};
+  }();
+  return cached;
 }
+
+}  // namespace
+
+bool VulkanBackend::IsAvailable() { return ProbeVulkan().available; }
+const char* VulkanBackend::UnavailableError() { return ProbeVulkan().reason.c_str(); }
 
 bool VulkanBackend::SupportsOp(OpType op) const {
   return impl_->fallback->SupportsOp(op);

@@ -1,5 +1,7 @@
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "core/log.h"
@@ -7,6 +9,21 @@
 #include "rvc.h"
 
 namespace {
+
+void PrintBackends() {
+  const rvc_backend_kind_t kinds[] = {RVC_BACKEND_AUTO,   RVC_BACKEND_CUDA,    RVC_BACKEND_VULKAN,
+                                      RVC_BACKEND_CPU_AVX2, RVC_BACKEND_CPU_NEON, RVC_BACKEND_CPU_REF};
+  const char* labels[] = {"auto", "cuda", "vulkan", "cpu_avx2", "cpu_neon", "cpu_ref"};
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+    char err[1024] = {};
+    const int32_t ok = rvc_backend_available(kinds[i], err, sizeof(err));
+    if (ok) {
+      std::printf("backend %-9s available%s%s\n", labels[i], err[0] ? " -> " : "", err);
+    } else {
+      std::printf("backend %-9s unavailable: %s\n", labels[i], err);
+    }
+  }
+}
 
 void Usage() {
   std::fprintf(stderr,
@@ -29,6 +46,8 @@ void Usage() {
                "  --rvc-version <1|2>  RVC architecture version (default 2)\n"
                "  --speaker <n>        speaker id (default 0)\n"
                "  --backend <name>     auto|ref|avx2|neon|vulkan|cuda (default auto)\n"
+               "                       an explicitly requested backend is an error, never a fallback\n"
+               "  --list-backends      print each backend and whether it is usable here\n"
                "  --threads <n>        CPU thread count (default 0 = auto)\n"
                "  --seed <n>           PRNG seed (default 42)\n"
                "  --noise-scale <f>    latent noise scale (default 0.66666)\n"
@@ -111,6 +130,9 @@ int main(int argc, char** argv) {
       opts.resample_only = true;
     } else if (arg == "--version" || arg == "-v") {
       std::printf("rvc %s\n", rvc_version_string());
+      return 0;
+    } else if (arg == "--list-backends") {
+      PrintBackends();
       return 0;
     } else if (arg == "--help" || arg == "-h") {
       Usage();
