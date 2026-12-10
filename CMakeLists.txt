@@ -32,10 +32,14 @@ add_library(rvc_rt
   src/rt/backends/cpu_ref/cpu_ref_backend.cpp
   src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
   src/rt/backends/cpu_neon/cpu_neon_backend.cpp
+  src/rt/backends/gpu_cuda/cuda_backend.cpp
 )
 target_include_directories(rvc_rt PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
+if(UNIX AND NOT APPLE)
+  target_link_libraries(rvc_rt PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 set(RVC_OPENMP_ENABLED FALSE)
 find_package(OpenMP)

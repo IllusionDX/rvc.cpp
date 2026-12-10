@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "rt/backend.h"
+#include "rt/backends/gpu_cuda/cuda_backend.h"
 #include "rt/graph.h"
 #include "rt/tensor.h"
 
@@ -151,6 +152,9 @@ int main() {
 #ifdef RVC_WITH_VULKAN
   RunBackendSuite(BackendKind::Vulkan);
 #endif
+  if (CudaBackend::IsAvailable()) {
+    RunBackendSuite(BackendKind::Cuda);
+  }
 
   if (g_failures == 0) {
     std::printf("test_backend_parity: ALL PASSED\n");

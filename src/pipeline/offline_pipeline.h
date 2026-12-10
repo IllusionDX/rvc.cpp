@@ -12,13 +12,18 @@ struct OfflineOptions {
   ModelPaths models;
   int version = 2;              // 1 or 2
   int output_sample_rate = 40000;
+  int final_sample_rate = 0;    // optional output WAV resample rate (0 = model sr)
   bool use_f0 = true;
   int speaker_id = 0;
+  int backend = 0;              // rvc_backend_kind_t (0 = auto)
+  int num_threads = 0;          // 0 = auto
   float pitch_shift = 0.0f;     // semitones
   float index_rate = 0.0f;      // 0..1
+  float filter_radius = 3.0f;   // median filter radius for F0 (0 = off)
   float rms_mix_rate = 0.25f;   // 0..1
   float protect = 0.33f;        // 0..0.5
   float noise_scale = 0.66666f;
+  uint64_t rng_seed = 42;
   bool resample_only = false;
 };
 

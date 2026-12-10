@@ -11,7 +11,8 @@ Two-layer design inspired by `llama.cpp`:
   - `cpu_avx2` (x86_64 AVX2 + FMA + OpenMP multi-threading, verified against `cpu_ref`)
   - `cpu_neon` (ARM64 / ARMv7 NEON + OpenMP multi-threading for Apple Silicon, ARM64 Linux, Android)
   - `vulkan` (cross-platform Vulkan Compute GPU backend with embedded SPIR-V shaders, verified against `cpu_ref`)
-  - Additional GPU backends: DirectML, Metal, CUDA (planned; gated on numerical parity against `cpu_ref`)
+  - `cuda` (native NVIDIA CUDA backend via dynamic Driver API + NVRTC + cuBLAS, verified against `cpu_ref`)
+  - Additional GPU backends: DirectML, Metal (planned; gated on numerical parity against `cpu_ref`)
   - Structured with separate `Param`, `Activation`, and `Grad` roles and differentiable primitive ops to support future training without rewriting the model layer.
 - **Layer 1.5 (`rvc_io`)** — Native PyTorch `.pth` / `.pt` / `.bin` loader:
   - Minimal ZIP reader (`STORE`, `DEFLATE` RFC 1951, ZIP64)
@@ -51,7 +52,7 @@ mic / wav
 | **M4** | FAISS retrieval integration into offline pipeline | Done |
 | **M5** | End-to-end offline conversion (`rvc_convert_buffer`, `rvc_cli`, MP3/WAV/FLAC) | Done |
 | **M6** | Streaming engine (ring buffers, lookahead, SOLA crossfade, 16k ↔ 32/40/48k alignment) | Done |
-| **M7** | Accelerated backends (`cpu_avx2`, `cpu_neon`, `vulkan` Done; CUDA / Metal / DirectML Pending) | In progress |
+| **M7** | Accelerated backends (`cpu_avx2`, `cpu_neon`, `vulkan`, `cuda` Done; Metal / DirectML Pending) | In progress |
 
 ## Layout
 

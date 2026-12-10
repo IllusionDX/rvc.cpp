@@ -31,6 +31,8 @@ int RunOffline(const OfflineOptions& opts) {
   cfg.sample_rate = opts.output_sample_rate;
   cfg.use_f0 = opts.use_f0 ? 1 : 0;
   cfg.speaker_id = opts.speaker_id;
+  cfg.backend = static_cast<rvc_backend_kind_t>(opts.backend);
+  cfg.num_threads = opts.num_threads;
   cfg.hubert_path = opts.models.content_encoder.c_str();
   cfg.rmvpe_path = opts.models.pitch_estimator.c_str();
   cfg.generator_path = opts.models.generator.c_str();
@@ -47,9 +49,11 @@ int RunOffline(const OfflineOptions& opts) {
   rvc_infer_params_default(&params);
   params.pitch_shift_semitones = opts.pitch_shift;
   params.index_rate = opts.index_rate;
+  params.filter_radius = opts.filter_radius;
   params.rms_mix_rate = opts.rms_mix_rate;
   params.protect = opts.protect;
   params.noise_scale = opts.noise_scale;
+  params.rng_seed = opts.rng_seed;
 
   float* out_pcm = nullptr;
   size_t out_frames = 0;
@@ -67,6 +71,10 @@ int RunOffline(const OfflineOptions& opts) {
   output.samples.assign(out_pcm, out_pcm + out_frames);
   rvc_free_buffer(out_pcm);
   rvc_destroy(ctx);
+
+  if (opts.final_sample_rate > 0 && opts.final_sample_rate != output.sample_rate) {
+    output = Resample(output, opts.final_sample_rate);
+  }
 
   if (!SaveWav(opts.output_path, output)) return 1;
   RVC_INFO("wrote %s (%zu frames @ %d Hz)", opts.output_path.c_str(), output.samples.size(),

@@ -18,6 +18,10 @@
 #include "pipeline/stream_engine.h"
 #include "rt/backend.h"
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 struct rvc_context {
   rvc_model_config_t config;
   std::unique_ptr<rvc::rt::Backend> backend;
@@ -226,13 +230,17 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
 
   auto ctx = std::make_unique<rvc_context>();
   ctx->config = *cfg;
+#if defined(_OPENMP)
+  if (cfg->num_threads > 0) omp_set_num_threads(cfg->num_threads);
+#endif
   ctx->backend = rvc::rt::CreateBackend(ToRtBackend(cfg->backend));
   if (!ctx->backend) return RVC_ERR_BACKEND;
 
   const bool cast_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef ||
                          ctx->backend->kind() == rvc::rt::BackendKind::CpuAvx2 ||
                          ctx->backend->kind() == rvc::rt::BackendKind::CpuNeon ||
-                         ctx->backend->kind() == rvc::rt::BackendKind::Vulkan);
+                         ctx->backend->kind() == rvc::rt::BackendKind::Vulkan ||
+                         ctx->backend->kind() == rvc::rt::BackendKind::Cuda);
   std::string err;
 
   if (cfg->hubert_path && cfg->hubert_path[0] != '\0') {
