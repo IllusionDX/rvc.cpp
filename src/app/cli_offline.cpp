@@ -10,8 +10,8 @@ namespace {
 
 void Usage() {
   std::fprintf(stderr,
-               "rvc_cli - offline native RVC v2 conversion\n"
-               "usage: rvc_cli --input in.{wav,mp3,flac} --output out.wav [options]\n"
+               "rvc-cli - offline native RVC v2 conversion\n"
+               "usage: rvc-cli --input in.{wav,mp3,flac} --output out.wav [options]\n"
                "options:\n"
                "  --model <path>       RVC generator checkpoint (.pth)\n"
                "  --hubert <path>      HuBERT/ContentVec checkpoint (.bin/.pth)\n"
