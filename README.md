@@ -8,7 +8,8 @@ Two-layer design inspired by `llama.cpp`:
 
 - **Layer 1 (`rvc_rt`)** — Model-agnostic tensor runtime, strided views, static compute graph (DAG), lifetime-reusing activation arena, and pluggable compute backends behind a common interface:
   - `cpu_ref` (scalar FP32 reference — ground truth for numerical parity)
-  - `cpu_avx2` (AVX2 + FMA + OpenMP multi-threading, verified against `cpu_ref`)
+  - `cpu_avx2` (x86_64 AVX2 + FMA + OpenMP multi-threading, verified against `cpu_ref`)
+  - `cpu_neon` (ARM64 / ARMv7 NEON + OpenMP multi-threading for Apple Silicon, ARM64 Linux, Android)
   - GPU backends: Vulkan, DirectML, Metal, CUDA (planned; gated on numerical parity against `cpu_ref`)
   - Structured with separate `Param`, `Activation`, and `Grad` roles and differentiable primitive ops to support future training without rewriting the model layer.
 - **Layer 1.5 (`rvc_io`)** — Native PyTorch `.pth` / `.pt` / `.bin` loader:

@@ -27,6 +27,7 @@ add_library(rvc_rt
   src/rt/backend.cpp
   src/rt/backends/cpu_ref/cpu_ref_backend.cpp
   src/rt/backends/cpu_avx2/cpu_avx2_backend.cpp
+  src/rt/backends/cpu_neon/cpu_neon_backend.cpp
 )
 target_include_directories(rvc_rt PUBLIC src)
 
