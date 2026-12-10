@@ -14,8 +14,10 @@ void Usage() {
                "usage: rvc-cli --input in.{wav,mp3,flac} --output out.wav [options]\n"
                "options:\n"
                "  --model <path>       RVC generator checkpoint (.pth)\n"
-               "  --hubert <path>      HuBERT/ContentVec checkpoint (.bin/.pth)\n"
-               "  --rmvpe <path>       RMVPE pitch checkpoint (.pt)\n"
+               "  --hubert <path>      HuBERT/ContentVec checkpoint (auto-downloaded if omitted)\n"
+               "  --rmvpe <path>       RMVPE pitch checkpoint (auto-downloaded if omitted)\n"
+               "  --cache-dir <dir>    directory for auto-downloaded base models\n"
+               "  --no-download        disable automatic HuggingFace base model download\n"
                "  --index <path>       optional FAISS retrieval index (.index)\n"
                "  --index-rate <f>     FAISS blend weight 0..1 (default 0.0)\n"
                "  --protect <f>        voiceless consonant protect 0..0.5 (default 0.33)\n"
@@ -61,6 +63,10 @@ int main(int argc, char** argv) {
       opts.models.content_encoder = value("--hubert");
     } else if (arg == "--rmvpe") {
       opts.models.pitch_estimator = value("--rmvpe");
+    } else if (arg == "--cache-dir") {
+      opts.cache_dir = value("--cache-dir");
+    } else if (arg == "--no-download") {
+      opts.auto_download = false;
     } else if (arg == "--index") {
       opts.models.feature_index = value("--index");
     } else if (arg == "--index-rate") {

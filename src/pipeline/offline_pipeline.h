@@ -24,6 +24,8 @@ struct OfflineOptions {
   float protect = 0.33f;        // 0..0.5
   float noise_scale = 0.66666f;
   uint64_t rng_seed = 42;
+  std::string cache_dir;        // empty -> DefaultModelCacheDir()
+  bool auto_download = true;    // auto-fetch HuBERT & RMVPE from HuggingFace if omitted
   bool resample_only = false;
 };
 
