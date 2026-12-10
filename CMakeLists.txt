@@ -72,6 +72,9 @@ if(RVC_WITH_VULKAN)
       "conv_transpose1d:kConvTranspose1dSpv"
       "conv2d:kConv2dSpv"
       "conv_transpose2d:kConvTranspose2dSpv"
+      "unary:kUnarySpv"
+      "binary:kBinarySpv"
+      "batchnorm2d:kBatchNorm2dSpv"
     )
     set(RVC_VK_GEN_HEADERS "")
     foreach(ITEM ${RVC_VK_SHADERS})

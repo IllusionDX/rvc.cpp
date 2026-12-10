@@ -409,11 +409,7 @@ bool Graph::Execute(Tensor* output, Backend& backend, bool retain_for_backward) 
   if (!output) return false;
   BuildTopo(output);
   if (!arena_.PlanAndAllocate(topo_, retain_for_backward)) return false;
-  for (Tensor* node : topo_) {
-    if (!node || node->op == OpType::None || IsViewOp(node->op)) continue;
-    if (!backend.ExecuteOp(*node)) return false;
-  }
-  return true;
+  return backend.ExecuteGraph(topo_);
 }
 
 }  // namespace rvc::rt

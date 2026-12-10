@@ -60,7 +60,7 @@ bool ActivationArena::PlanAndAllocate(const std::vector<Tensor*>& topo_nodes,
     if (IsViewOp(t->op)) continue;  // Views alias their input's storage.
     if (t->has_storage()) continue;  // Pre-bound external/persistent storage.
 
-    const size_t req = AlignUp(std::max<size_t>(t->nbytes(), 64), 64);
+    const size_t req = AlignUp(std::max<size_t>(t->nbytes(), 256), 256);
     size_t chosen_off = high_water;
 
     if (!retain_for_backward) {

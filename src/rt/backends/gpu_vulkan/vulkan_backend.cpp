@@ -6,18 +6,22 @@
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "rt/backends/cpu_avx2/cpu_avx2_backend.h"
 #include "rt/backends/cpu_neon/cpu_neon_backend.h"
 #include "rt/backends/cpu_ref/cpu_ref_backend.h"
 
+#include "batchnorm2d_spv.h"
+#include "binary_spv.h"
 #include "conv1d_spv.h"
 #include "conv2d_spv.h"
 #include "conv_transpose1d_spv.h"
 #include "conv_transpose2d_spv.h"
 #include "linear_spv.h"
 #include "matmul_spv.h"
+#include "unary_spv.h"
 
 namespace rvc::rt {
 
@@ -53,15 +57,83 @@ struct GpuBuffer {
   void* mapped = nullptr;
 };
 
+struct BufSlice {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceSize offset = 0;
+  VkDeviceSize range = 0;
+};
+
 struct ComputePipeline {
   VkDescriptorSetLayout ds_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
-  VkDescriptorSet ds = VK_NULL_HANDLE;
   uint32_t num_bindings = 0;
 };
 
 uint32_t DivUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+VkDeviceSize AlignUp(VkDeviceSize n, VkDeviceSize align) {
+  if (align <= 1) return n;
+  return (n + align - 1) & ~(align - 1);
+}
+
+const Tensor* TraceRoot(const Tensor* t) {
+  while (t && IsViewOp(t->op) && !t->inputs.empty()) {
+    t = t->inputs[0];
+  }
+  return t;
+}
+
+int UnaryOpId(OpType op) {
+  switch (op) {
+    case OpType::ReLU: return 0;
+    case OpType::LeakyReLU: return 1;
+    case OpType::GELU: return 2;
+    case OpType::Sigmoid: return 3;
+    case OpType::Tanh: return 4;
+    case OpType::Scale: return 5;
+    case OpType::Exp: return 6;
+    case OpType::Log: return 7;
+    case OpType::Clamp: return 8;
+    default: return -1;
+  }
+}
+
+int BinaryOpId(OpType op) {
+  switch (op) {
+    case OpType::Add: return 0;
+    case OpType::Sub: return 1;
+    case OpType::Mul: return 2;
+    case OpType::Div: return 3;
+    default: return -1;
+  }
+}
+
+// Checks if `a op b` fits the fast binary shader (same shape, or [N,C,L] op [N,C,1]).
+bool MatchBinaryBroadcast(const Tensor& a, const Tensor& b, int32_t* b_div, int32_t* b_mod) {
+  if (!IsContigF32(a) || !IsContigF32(b)) return false;
+  if (a.ndim == b.ndim) {
+    bool same = true;
+    for (int d = 0; d < a.ndim; ++d) {
+      if (a.shape[d] != b.shape[d]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      *b_div = 1;
+      *b_mod = 0;
+      return true;
+    }
+    // [N, C, L] op [N, C, 1]
+    if (a.ndim == 3 && a.shape[0] == b.shape[0] && a.shape[1] == b.shape[1] && b.shape[2] == 1) {
+      *b_div = static_cast<int32_t>(a.shape[2]);
+      *b_mod = 0;
+      return true;
+    }
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -72,6 +144,7 @@ struct VulkanBackend::Impl {
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queue_family = 0;
+  VkDeviceSize min_ssbo_align = 256;
 
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -84,20 +157,33 @@ struct VulkanBackend::Impl {
   ComputePipeline pipe_conv_t1d;
   ComputePipeline pipe_conv2d;
   ComputePipeline pipe_conv_t2d;
+  ComputePipeline pipe_unary;
+  ComputePipeline pipe_binary;
+  ComputePipeline pipe_bn2d;
 
-  // Reusable persistently-mapped host-visible staging buffers + DEVICE_LOCAL VRAM scratch buffers
-  GpuBuffer io_a;
-  GpuBuffer io_b;
-  GpuBuffer io_bias;
-  GpuBuffer io_out;
-  GpuBuffer dev_a;
-  GpuBuffer dev_b;
-  GpuBuffer dev_out;
-  GpuBuffer staging;
-  GpuBuffer dummy_buf;  // 16-byte buffer bound when optional bias is nullptr
+  // Persistent GPU/Host buffers
+  GpuBuffer dev_arena;     // Mirrors ActivationArena 1:1 in DEVICE_LOCAL VRAM
+  GpuBuffer upload_stage;  // Host-visible ring for batched uploads into VRAM
+  GpuBuffer readback_stage;  // HOST_CACHED ring for batched readbacks to host RAM
+  GpuBuffer dev_scratch;   // DEVICE_LOCAL scratch for non-arena leaf inputs
+  GpuBuffer param_stage;   // Host-visible staging for one-time param uploads
+  GpuBuffer dummy_buf;     // 16-byte dummy buffer for null optional bias
 
   // Device-local VRAM cache for persistent model weights (TensorRole::Param)
   std::unordered_map<const Storage*, GpuBuffer> param_cache;
+
+  // Batch state during ExecuteGraph
+  bool batch_active = false;
+  uint32_t batch_ops = 0;
+  VkDeviceSize upload_cursor = 0;
+  VkDeviceSize scratch_cursor = 0;
+  VkDeviceSize readback_cursor = 0;
+  struct PendingReadback {
+    Tensor* tensor;
+    VkDeviceSize rb_offset;
+    VkDeviceSize nbytes;
+  };
+  std::vector<PendingReadback> pending_readbacks;
 
   std::unique_ptr<Backend> fallback;
 
@@ -128,7 +214,7 @@ struct VulkanBackend::Impl {
 
   bool CreateBuffer(VkDeviceSize sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
                     bool map, GpuBuffer* out) {
-    if (sz < 16) sz = 16;
+    if (sz < 256) sz = 256;
     VkBufferCreateInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bi.size = sz;
@@ -172,10 +258,10 @@ struct VulkanBackend::Impl {
     b.size = 0;
   }
 
-  bool EnsureHostBuffer(GpuBuffer& buf, VkDeviceSize needed, bool prefer_cached = false) {
+  bool EnsureHostBuffer(GpuBuffer& buf, VkDeviceSize needed, bool prefer_cached) {
     if (buf.buffer != VK_NULL_HANDLE && buf.size >= needed) return true;
     DestroyBuffer(buf);
-    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(needed, 65536);
+    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(needed, 16 * 1024 * 1024);
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -196,7 +282,7 @@ struct VulkanBackend::Impl {
   bool EnsureDeviceBuffer(GpuBuffer& buf, VkDeviceSize needed) {
     if (buf.buffer != VK_NULL_HANDLE && buf.size >= needed) return true;
     DestroyBuffer(buf);
-    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(needed, 65536);
+    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(needed, 16 * 1024 * 1024);
     return CreateBuffer(
         alloc_sz,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -204,59 +290,239 @@ struct VulkanBackend::Impl {
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, &buf);
   }
 
-  // Returns a device-local buffer for any input tensor:
-  // - Persistent Param tensors are uploaded once to VRAM and cached.
-  // - Activations are copied to host staging and scheduled for DMA into `dev_scratch`.
-  VkBuffer PrepareInput(const Tensor& t, GpuBuffer& host_stage, GpuBuffer& dev_scratch,
-                        VkDeviceSize* out_dma_bytes) {
-    *out_dma_bytes = 0;
-    const VkDeviceSize nbytes = static_cast<VkDeviceSize>(t.nbytes());
-    if (t.role == TensorRole::Param && t.storage && t.byte_offset == 0 && IsContigF32(t)) {
-      auto it = param_cache.find(t.storage.get());
-      if (it != param_cache.end()) return it->second.buffer;
+  bool BeginBatch() {
+    if (batch_active) return true;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandBuffer(cmd, 0);
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+    batch_active = true;
+    batch_ops = 0;
+    upload_cursor = 0;
+    scratch_cursor = 0;
+    readback_cursor = 0;
+    pending_readbacks.clear();
+    return true;
+  }
 
-      GpuBuffer dev_buf;
-      if (EnsureHostBuffer(staging, nbytes) &&
-          CreateBuffer(nbytes,
-                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, &dev_buf)) {
-        std::memcpy(staging.mapped, t.data_as<float>(), static_cast<size_t>(nbytes));
+  bool FlushBatch() {
+    if (!batch_active) return true;
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+      batch_active = false;
+      return false;
+    }
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkResetFences(device, 1, &fence);
+    const bool ok = (vkQueueSubmit(queue, 1, &si, fence) == VK_SUCCESS) &&
+                    (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
 
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkResetCommandBuffer(cmd, 0);
-        vkBeginCommandBuffer(cmd, &bi);
-        VkBufferCopy region{0, 0, nbytes};
-        vkCmdCopyBuffer(cmd, staging.buffer, dev_buf.buffer, 1, &region);
-        vkEndCommandBuffer(cmd);
-
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        vkResetFences(device, 1, &fence);
-        vkQueueSubmit(queue, 1, &si, fence);
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-
-        param_cache[t.storage.get()] = dev_buf;
-        return dev_buf.buffer;
+    if (ok) {
+      for (const auto& rb : pending_readbacks) {
+        std::memcpy(rb.tensor->raw_ptr(),
+                    static_cast<const uint8_t*>(readback_stage.mapped) + rb.rb_offset,
+                    static_cast<size_t>(rb.nbytes));
       }
-      DestroyBuffer(dev_buf);
+    }
+    vkResetDescriptorPool(device, desc_pool, 0);
+    batch_active = false;
+    batch_ops = 0;
+    upload_cursor = 0;
+    scratch_cursor = 0;
+    readback_cursor = 0;
+    pending_readbacks.clear();
+    return ok;
+  }
+
+  void CmdBarrier(VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+                  VkPipelineStageFlags dst_stage, VkAccessFlags dst_access) {
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = src_access;
+    mb.dstAccessMask = dst_access;
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+  }
+
+  // Ensures a persistent Param tensor is cached in DEVICE_LOCAL VRAM (flushes active batch if upload needed).
+  bool EnsureParamCached(const Tensor& t, BufSlice* out_slice) {
+    if (t.role != TensorRole::Param || !t.storage || t.byte_offset != 0 || !IsContigF32(t)) {
+      return false;
+    }
+    const VkDeviceSize nbytes = static_cast<VkDeviceSize>(t.nbytes());
+    auto it = param_cache.find(t.storage.get());
+    if (it != param_cache.end()) {
+      *out_slice = {it->second.buffer, 0, nbytes};
+      return true;
     }
 
-    if (!EnsureHostBuffer(host_stage, nbytes) || !EnsureDeviceBuffer(dev_scratch, nbytes)) {
-      return VK_NULL_HANDLE;
+    // Must not nest command buffer recording
+    if (batch_active && !FlushBatch()) return false;
+
+    GpuBuffer dev_buf;
+    if (!EnsureHostBuffer(param_stage, nbytes, false) ||
+        !CreateBuffer(nbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, &dev_buf)) {
+      DestroyBuffer(dev_buf);
+      return false;
     }
+    std::memcpy(param_stage.mapped, t.data_as<float>(), static_cast<size_t>(nbytes));
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandBuffer(cmd, 0);
+    vkBeginCommandBuffer(cmd, &bi);
+    VkBufferCopy region{0, 0, nbytes};
+    vkCmdCopyBuffer(cmd, param_stage.buffer, dev_buf.buffer, 1, &region);
+    vkEndCommandBuffer(cmd);
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    vkResetFences(device, 1, &fence);
+    if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS ||
+        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      DestroyBuffer(dev_buf);
+      return false;
+    }
+    param_cache[t.storage.get()] = dev_buf;
+    *out_slice = {dev_buf.buffer, 0, nbytes};
+    return true;
+  }
+
+  // Resolves any input tensor to a DEVICE_LOCAL BufSlice for use in the current batch.
+  bool PrepareBatchInput(const Tensor& t, const Storage* arena_storage,
+                         std::unordered_set<const Tensor*>& gpu_valid, BufSlice* out_slice) {
+    const VkDeviceSize nbytes = static_cast<VkDeviceSize>(t.nbytes());
+    if (EnsureParamCached(t, out_slice)) return true;
+
+    // 1. Already resident in dev_arena?
+    const bool in_arena = (arena_storage != nullptr && t.storage.get() == arena_storage);
+    const bool aligned = ((t.byte_offset % min_ssbo_align) == 0);
+    const Tensor* root = TraceRoot(&t);
+    if (in_arena && IsContigF32(t) && aligned &&
+        (gpu_valid.count(&t) || (root && gpu_valid.count(root)))) {
+      *out_slice = {dev_arena.buffer, t.byte_offset, nbytes};
+      return true;
+    }
+
+    // 2. Needs upload from host -> VRAM
+    const VkDeviceSize aligned_sz = AlignUp(nbytes, min_ssbo_align);
+    if (upload_cursor + aligned_sz > upload_stage.size) {
+      if (!FlushBatch()) return false;
+      if (!EnsureHostBuffer(upload_stage, aligned_sz, false)) return false;
+    }
+    if (!BeginBatch()) return false;
+
+    uint8_t* dst_map = static_cast<uint8_t*>(upload_stage.mapped) + upload_cursor;
     if (IsContigF32(t)) {
-      std::memcpy(host_stage.mapped, t.data_as<float>(), static_cast<size_t>(nbytes));
+      std::memcpy(dst_map, t.data_as<float>(), static_cast<size_t>(nbytes));
     } else {
       std::vector<float> tmp;
       CopyToContiguousF32(t, &tmp);
-      std::memcpy(host_stage.mapped, tmp.data(), tmp.size() * sizeof(float));
+      std::memcpy(dst_map, tmp.data(), static_cast<size_t>(nbytes));
     }
-    *out_dma_bytes = nbytes;
-    return dev_scratch.buffer;
+
+    if (in_arena && IsContigF32(t) && aligned) {
+      VkBufferCopy r{upload_cursor, t.byte_offset, nbytes};
+      vkCmdCopyBuffer(cmd, upload_stage.buffer, dev_arena.buffer, 1, &r);
+      CmdBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+      upload_cursor += aligned_sz;
+      gpu_valid.insert(&t);
+      *out_slice = {dev_arena.buffer, t.byte_offset, nbytes};
+      return true;
+    }
+
+    // Non-arena leaf or unaligned view -> upload into dev_scratch ring
+    if (scratch_cursor + aligned_sz > dev_scratch.size) {
+      if (!FlushBatch()) return false;
+      if (!EnsureDeviceBuffer(dev_scratch, aligned_sz)) return false;
+      if (!BeginBatch()) return false;
+      // Re-copy into upload_stage at cursor 0 after flush
+      dst_map = static_cast<uint8_t*>(upload_stage.mapped);
+      if (IsContigF32(t)) {
+        std::memcpy(dst_map, t.data_as<float>(), static_cast<size_t>(nbytes));
+      } else {
+        std::vector<float> tmp;
+        CopyToContiguousF32(t, &tmp);
+        std::memcpy(dst_map, tmp.data(), static_cast<size_t>(nbytes));
+      }
+    }
+    VkBufferCopy r{upload_cursor, scratch_cursor, nbytes};
+    vkCmdCopyBuffer(cmd, upload_stage.buffer, dev_scratch.buffer, 1, &r);
+    CmdBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    *out_slice = {dev_scratch.buffer, scratch_cursor, nbytes};
+    upload_cursor += aligned_sz;
+    scratch_cursor += aligned_sz;
+    return true;
+  }
+
+  bool RecordDispatch(const ComputePipeline& pipe, const BufSlice* slices, const void* push_data,
+                      uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (batch_ops >= 1000) {
+      if (!FlushBatch()) return false;
+    }
+    if (!BeginBatch()) return false;
+
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = desc_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &pipe.ds_layout;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(device, &dsai, &ds) != VK_SUCCESS) return false;
+
+    VkDescriptorBufferInfo infos[6];
+    VkWriteDescriptorSet writes[6];
+    for (uint32_t i = 0; i < pipe.num_bindings; ++i) {
+      infos[i] = {slices[i].buffer, slices[i].offset, slices[i].range};
+      writes[i] = {};
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = ds;
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device, pipe.num_bindings, writes, 0, nullptr);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &ds, 0,
+                            nullptr);
+    if (push_bytes > 0) {
+      vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
+    }
+    vkCmdDispatch(cmd, gx, gy, gz);
+    // Ensure subsequent compute ops see writes from this dispatch
+    CmdBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    ++batch_ops;
+    return true;
+  }
+
+  bool ScheduleReadback(Tensor* t) {
+    const VkDeviceSize nbytes = static_cast<VkDeviceSize>(t->nbytes());
+    const VkDeviceSize aligned_sz = AlignUp(nbytes, 256);
+    if (readback_cursor + aligned_sz > readback_stage.size) {
+      if (!FlushBatch()) return false;
+      if (!EnsureHostBuffer(readback_stage, aligned_sz, /*prefer_cached=*/true)) return false;
+      if (!BeginBatch()) return false;
+    }
+    if (!BeginBatch()) return false;
+    CmdBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferCopy r{t->byte_offset, readback_cursor, nbytes};
+    vkCmdCopyBuffer(cmd, dev_arena.buffer, readback_stage.buffer, 1, &r);
+    pending_readbacks.push_back({t, readback_cursor, nbytes});
+    readback_cursor += aligned_sz;
+    return true;
   }
 
   bool CreatePipeline(const uint32_t* spv, size_t spv_bytes, uint32_t num_bindings,
@@ -305,16 +571,10 @@ struct VulkanBackend::Impl {
     cpi.stage.module = mod;
     cpi.stage.pName = "main";
     cpi.layout = out->layout;
-    VkResult res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &out->pipeline);
+    VkResult res =
+        vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, nullptr, &out->pipeline);
     vkDestroyShaderModule(device, mod, nullptr);
-    if (res != VK_SUCCESS) return false;
-
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = desc_pool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &out->ds_layout;
-    return vkAllocateDescriptorSets(device, &dsai, &out->ds) == VK_SUCCESS;
+    return res == VK_SUCCESS;
   }
 
   void DestroyPipeline(ComputePipeline& p) {
@@ -323,76 +583,6 @@ struct VulkanBackend::Impl {
     if (p.layout) vkDestroyPipelineLayout(device, p.layout, nullptr);
     if (p.ds_layout) vkDestroyDescriptorSetLayout(device, p.ds_layout, nullptr);
     p = {};
-  }
-
-  bool DispatchWithDma(ComputePipeline& pipe, const VkBuffer* bufs, const void* push_data,
-                       uint32_t push_bytes, uint32_t gx, uint32_t gy, uint32_t gz,
-                       VkDeviceSize dma_a_bytes, VkDeviceSize dma_b_bytes,
-                       VkDeviceSize dma_out_bytes) {
-    std::vector<VkDescriptorBufferInfo> infos(pipe.num_bindings);
-    std::vector<VkWriteDescriptorSet> writes(pipe.num_bindings);
-    for (uint32_t i = 0; i < pipe.num_bindings; ++i) {
-      infos[i] = {bufs[i], 0, VK_WHOLE_SIZE};
-      writes[i] = {};
-      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      writes[i].dstSet = pipe.ds;
-      writes[i].dstBinding = i;
-      writes[i].descriptorCount = 1;
-      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[i].pBufferInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(device, pipe.num_bindings, writes.data(), 0, nullptr);
-
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(cmd, 0);
-    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
-
-    if (dma_a_bytes > 0) {
-      VkBufferCopy r{0, 0, dma_a_bytes};
-      vkCmdCopyBuffer(cmd, io_a.buffer, dev_a.buffer, 1, &r);
-    }
-    if (dma_b_bytes > 0) {
-      VkBufferCopy r{0, 0, dma_b_bytes};
-      vkCmdCopyBuffer(cmd, io_b.buffer, dev_b.buffer, 1, &r);
-    }
-    if (dma_a_bytes > 0 || dma_b_bytes > 0) {
-      VkMemoryBarrier mb{};
-      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           0, 1, &mb, 0, nullptr, 0, nullptr);
-    }
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &pipe.ds, 0,
-                            nullptr);
-    if (push_bytes > 0) {
-      vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
-    }
-    vkCmdDispatch(cmd, gx, gy, gz);
-
-    if (dma_out_bytes > 0) {
-      VkMemoryBarrier mb{};
-      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-      mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-      mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           0, 1, &mb, 0, nullptr, 0, nullptr);
-      VkBufferCopy r{0, 0, dma_out_bytes};
-      vkCmdCopyBuffer(cmd, dev_out.buffer, io_out.buffer, 1, &r);
-    }
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
-
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    vkResetFences(device, 1, &fence);
-    if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
-    return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
   }
 
   bool Init() {
@@ -412,7 +602,6 @@ struct VulkanBackend::Impl {
     std::vector<VkPhysicalDevice> devs(dev_count);
     vkEnumeratePhysicalDevices(instance, &dev_count, devs.data());
 
-    // Prefer discrete GPU with compute queue
     int best_score = -1;
     for (VkPhysicalDevice d : devs) {
       uint32_t qcount = 0;
@@ -438,6 +627,7 @@ struct VulkanBackend::Impl {
         best_score = score;
         phys = d;
         queue_family = static_cast<uint32_t>(qf);
+        min_ssbo_align = std::max<VkDeviceSize>(dp.limits.minStorageBufferOffsetAlignment, 16);
       }
     }
     if (phys == VK_NULL_HANDLE) return false;
@@ -473,18 +663,20 @@ struct VulkanBackend::Impl {
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(device, &fci, nullptr, &fence) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32};
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 16;
+    dpci.maxSets = 2048;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool) != VK_SUCCESS) return false;
 
-    if (!CreateBuffer(
-            16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true,
-            &dummy_buf)) {
+    if (!CreateBuffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      true, &dummy_buf) ||
+        !EnsureHostBuffer(upload_stage, 16 * 1024 * 1024, false) ||
+        !EnsureHostBuffer(readback_stage, 16 * 1024 * 1024, true) ||
+        !EnsureDeviceBuffer(dev_scratch, 16 * 1024 * 1024)) {
       return false;
     }
 
@@ -499,7 +691,11 @@ struct VulkanBackend::Impl {
         !CreatePipeline(vk_spv::kConv2dSpv, vk_spv::kConv2dSpv_size, 4, 17 * sizeof(int32_t),
                         &pipe_conv2d) ||
         !CreatePipeline(vk_spv::kConvTranspose2dSpv, vk_spv::kConvTranspose2dSpv_size, 4,
-                        17 * sizeof(int32_t), &pipe_conv_t2d)) {
+                        17 * sizeof(int32_t), &pipe_conv_t2d) ||
+        !CreatePipeline(vk_spv::kUnarySpv, vk_spv::kUnarySpv_size, 2, 16, &pipe_unary) ||
+        !CreatePipeline(vk_spv::kBinarySpv, vk_spv::kBinarySpv_size, 3, 4 * sizeof(int32_t),
+                        &pipe_binary) ||
+        !CreatePipeline(vk_spv::kBatchNorm2dSpv, vk_spv::kBatchNorm2dSpv_size, 6, 24, &pipe_bn2d)) {
       return false;
     }
 
@@ -511,14 +707,11 @@ struct VulkanBackend::Impl {
       vkDeviceWaitIdle(device);
       for (auto& kv : param_cache) DestroyBuffer(kv.second);
       param_cache.clear();
-      DestroyBuffer(io_a);
-      DestroyBuffer(io_b);
-      DestroyBuffer(io_bias);
-      DestroyBuffer(io_out);
-      DestroyBuffer(dev_a);
-      DestroyBuffer(dev_b);
-      DestroyBuffer(dev_out);
-      DestroyBuffer(staging);
+      DestroyBuffer(dev_arena);
+      DestroyBuffer(upload_stage);
+      DestroyBuffer(readback_stage);
+      DestroyBuffer(dev_scratch);
+      DestroyBuffer(param_stage);
       DestroyBuffer(dummy_buf);
       DestroyPipeline(pipe_linear);
       DestroyPipeline(pipe_matmul);
@@ -526,6 +719,9 @@ struct VulkanBackend::Impl {
       DestroyPipeline(pipe_conv_t1d);
       DestroyPipeline(pipe_conv2d);
       DestroyPipeline(pipe_conv_t2d);
+      DestroyPipeline(pipe_unary);
+      DestroyPipeline(pipe_binary);
+      DestroyPipeline(pipe_bn2d);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
       if (fence) vkDestroyFence(device, fence, nullptr);
       if (cmd_pool) vkDestroyCommandPool(device, cmd_pool, nullptr);
@@ -538,167 +734,303 @@ struct VulkanBackend::Impl {
     }
   }
 
-  bool ExecLinear(Tensor& out) {
-    const Tensor& x = *out.inputs[0];
-    const Tensor& w = *out.inputs[1];
-    const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
-    if (!IsContigF32(out)) return false;
-
-    const int32_t N = static_cast<int32_t>(w.shape[0]);
-    const int32_t K = static_cast<int32_t>(w.shape[1]);
-    const int32_t M = static_cast<int32_t>(x.numel() / K);
-
-    VkDeviceSize dma_x = 0, dma_w = 0, dma_b = 0;
-    VkBuffer bx = PrepareInput(x, io_a, dev_a, &dma_x);
-    VkBuffer bw = PrepareInput(w, io_b, dev_b, &dma_w);
-    VkBuffer bb = b ? PrepareInput(*b, io_bias, io_bias, &dma_b) : dummy_buf.buffer;
-    if (!bx || !bw || !bb || !EnsureHostBuffer(io_out, out.nbytes(), /*prefer_cached=*/true) ||
-        !EnsureDeviceBuffer(dev_out, out.nbytes())) {
+  // Attempts to record `out` onto the active GPU command buffer. Returns false if unsupported on GPU.
+  bool TryRecordGpuOp(Tensor& out, const Storage* arena_storage,
+                      std::unordered_set<const Tensor*>& gpu_valid) {
+    if (!IsContigF32(out) || out.storage.get() != arena_storage ||
+        (out.byte_offset % min_ssbo_align) != 0) {
       return false;
     }
+    const BufSlice out_slice{dev_arena.buffer, out.byte_offset, out.nbytes()};
+    const BufSlice dummy_slice{dummy_buf.buffer, 0, 16};
 
-    int32_t pc[4] = {M, K, N, b ? 1 : 0};
-    VkBuffer bufs[4] = {bx, bw, bb, dev_out.buffer};
-    if (!DispatchWithDma(pipe_linear, bufs, pc, sizeof(pc), DivUp(static_cast<uint32_t>(N), 16),
-                         DivUp(static_cast<uint32_t>(M), 16), 1, dma_x, dma_w, out.nbytes())) {
-      return false;
+    switch (out.op) {
+      case OpType::Linear: {
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        BufSlice sx, sw, sb = dummy_slice;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            !PrepareBatchInput(w, arena_storage, gpu_valid, &sw) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb))) {
+          return false;
+        }
+        const int32_t N = static_cast<int32_t>(w.shape[0]);
+        const int32_t K = static_cast<int32_t>(w.shape[1]);
+        const int32_t M = static_cast<int32_t>(x.numel() / K);
+        int32_t pc[4] = {M, K, N, b ? 1 : 0};
+        BufSlice bufs[4] = {sx, sw, sb, out_slice};
+        return RecordDispatch(pipe_linear, bufs, pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(N), 16),
+                              DivUp(static_cast<uint32_t>(M), 16), 1);
+      }
+
+      case OpType::MatMul: {
+        const Tensor& a = *out.inputs[0];
+        const Tensor& b = *out.inputs[1];
+        const int32_t M = static_cast<int32_t>(a.shape[a.ndim - 2]);
+        const int32_t K = static_cast<int32_t>(a.shape[a.ndim - 1]);
+        const int32_t N = static_cast<int32_t>(b.shape[b.ndim - 1]);
+        const int32_t b0 = out.ndim >= 3 ? static_cast<int32_t>(out.shape[0]) : 1;
+        const int32_t b1 = out.ndim >= 4 ? static_cast<int32_t>(out.shape[1]) : 1;
+        const int32_t total_batches = b0 * b1;
+        const int64_t a_batches = a.numel() / (static_cast<int64_t>(M) * K);
+        const int64_t b_batches = b.numel() / (static_cast<int64_t>(K) * N);
+        if ((a_batches != 1 && a_batches != total_batches) ||
+            (b_batches != 1 && b_batches != total_batches)) {
+          return false;
+        }
+        BufSlice sa, sb;
+        if (!PrepareBatchInput(a, arena_storage, gpu_valid, &sa) ||
+            !PrepareBatchInput(b, arena_storage, gpu_valid, &sb)) {
+          return false;
+        }
+        int32_t pc[6] = {M, K, N, (a_batches == 1) ? 0 : (M * K), (b_batches == 1) ? 0 : (K * N),
+                         M * N};
+        BufSlice bufs[3] = {sa, sb, out_slice};
+        return RecordDispatch(pipe_matmul, bufs, pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(N), 16),
+                              DivUp(static_cast<uint32_t>(M), 16),
+                              static_cast<uint32_t>(total_batches));
+      }
+
+      case OpType::Conv1D:
+      case OpType::ConvTranspose1D: {
+        const bool transposed = (out.op == OpType::ConvTranspose1D);
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        BufSlice sx, sw, sb = dummy_slice;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            !PrepareBatchInput(w, arena_storage, gpu_valid, &sw) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb))) {
+          return false;
+        }
+        const int32_t N = static_cast<int32_t>(x.shape[0]);
+        const int32_t Cin = static_cast<int32_t>(x.shape[1]);
+        const int32_t Lin = static_cast<int32_t>(x.shape[2]);
+        const int32_t Cout = static_cast<int32_t>(out.shape[1]);
+        const int32_t K = static_cast<int32_t>(w.shape[2]);
+        const int32_t Lout = static_cast<int32_t>(out.shape[2]);
+        int32_t pc[11] = {
+            N, Cin, Lin, Cout, K, Lout, out.params.i[0], out.params.i[1],
+            transposed ? out.params.i[3] : out.params.i[2],
+            transposed ? out.params.i[4] : out.params.i[3], b ? 1 : 0,
+        };
+        BufSlice bufs[4] = {sx, sw, sb, out_slice};
+        return RecordDispatch(transposed ? pipe_conv_t1d : pipe_conv1d, bufs, pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(Lout), 64),
+                              DivUp(static_cast<uint32_t>(Cout), 4), static_cast<uint32_t>(N));
+      }
+
+      case OpType::Conv2D:
+      case OpType::ConvTranspose2D: {
+        const bool transposed = (out.op == OpType::ConvTranspose2D);
+        const Tensor& x = *out.inputs[0];
+        const Tensor& w = *out.inputs[1];
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        BufSlice sx, sw, sb = dummy_slice;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            !PrepareBatchInput(w, arena_storage, gpu_valid, &sw) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb))) {
+          return false;
+        }
+        const int32_t N = static_cast<int32_t>(x.shape[0]);
+        const int32_t Cin = static_cast<int32_t>(x.shape[1]);
+        const int32_t Hin = static_cast<int32_t>(x.shape[2]);
+        const int32_t Win = static_cast<int32_t>(x.shape[3]);
+        const int32_t Cout = static_cast<int32_t>(out.shape[1]);
+        const int32_t KH = static_cast<int32_t>(w.shape[2]);
+        const int32_t KW = static_cast<int32_t>(w.shape[3]);
+        const int32_t Hout = static_cast<int32_t>(out.shape[2]);
+        const int32_t Wout = static_cast<int32_t>(out.shape[3]);
+        int32_t pc[17] = {
+            N, Cin, Hin, Win, Cout, KH, KW, Hout, Wout,
+            out.params.i[0], out.params.i[1], out.params.i[2], out.params.i[3],
+            transposed ? out.params.i[6] : out.params.i[4],
+            transposed ? out.params.i[7] : out.params.i[5],
+            transposed ? out.params.i[8] : out.params.i[6], b ? 1 : 0,
+        };
+        BufSlice bufs[4] = {sx, sw, sb, out_slice};
+        return RecordDispatch(transposed ? pipe_conv_t2d : pipe_conv2d, bufs, pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(Wout), 16),
+                              DivUp(static_cast<uint32_t>(Hout), 16),
+                              static_cast<uint32_t>(N * Cout));
+      }
+
+      case OpType::BatchNorm2D: {
+        const Tensor& x = *out.inputs[0];
+        const Tensor* w = out.inputs[1];
+        const Tensor* b = out.inputs[2];
+        const Tensor& m = *out.inputs[3];
+        const Tensor& v = *out.inputs[4];
+        BufSlice sx, sw = dummy_slice, sb = dummy_slice, sm, sv;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            (w && !PrepareBatchInput(*w, arena_storage, gpu_valid, &sw)) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb)) ||
+            !PrepareBatchInput(m, arena_storage, gpu_valid, &sm) ||
+            !PrepareBatchInput(v, arena_storage, gpu_valid, &sv)) {
+          return false;
+        }
+        struct BnPc {
+          int32_t count;
+          int32_t C;
+          int32_t HW;
+          float eps;
+          int32_t has_w;
+          int32_t has_b;
+        } pc{static_cast<int32_t>(out.numel()), static_cast<int32_t>(x.shape[1]),
+             static_cast<int32_t>(x.shape[2] * x.shape[3]), out.params.f[0], w ? 1 : 0, b ? 1 : 0};
+        BufSlice bufs[6] = {sx, sw, sb, sm, sv, out_slice};
+        return RecordDispatch(pipe_bn2d, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::ReLU:
+      case OpType::LeakyReLU:
+      case OpType::GELU:
+      case OpType::Sigmoid:
+      case OpType::Tanh:
+      case OpType::Scale:
+      case OpType::Exp:
+      case OpType::Log:
+      case OpType::Clamp: {
+        const Tensor& x = *out.inputs[0];
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        struct UnaryPc {
+          int32_t count;
+          int32_t op_id;
+          float p0;
+          float p1;
+        } pc{static_cast<int32_t>(out.numel()), UnaryOpId(out.op), out.params.f[0],
+             out.params.f[1]};
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_unary, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::Add:
+      case OpType::Sub:
+      case OpType::Mul:
+      case OpType::Div: {
+        const Tensor& a = *out.inputs[0];
+        const Tensor& b = *out.inputs[1];
+        int32_t b_div = 1, b_mod = 0;
+        if (!MatchBinaryBroadcast(a, b, &b_div, &b_mod)) return false;
+        BufSlice sa, sb;
+        if (!PrepareBatchInput(a, arena_storage, gpu_valid, &sa) ||
+            !PrepareBatchInput(b, arena_storage, gpu_valid, &sb)) {
+          return false;
+        }
+        int32_t pc[4] = {static_cast<int32_t>(out.numel()), BinaryOpId(out.op), b_div, b_mod};
+        BufSlice bufs[3] = {sa, sb, out_slice};
+        return RecordDispatch(pipe_binary, bufs, pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc[0]), 256), 1, 1);
+      }
+
+      default:
+        return false;
     }
-    std::memcpy(out.data_as<float>(), io_out.mapped, out.nbytes());
-    return true;
   }
 
-  bool ExecMatMul(Tensor& out) {
-    const Tensor& a = *out.inputs[0];
-    const Tensor& b = *out.inputs[1];
-    if (!IsContigF32(out)) return false;
+  bool ExecuteGraphBatched(const std::vector<Tensor*>& topo_nodes) {
+    if (!ready || topo_nodes.empty()) {
+      for (Tensor* node : topo_nodes) {
+        if (!node || node->op == OpType::None || IsViewOp(node->op)) continue;
+        if (!fallback->ExecuteOp(*node)) return false;
+      }
+      return true;
+    }
 
-    const int32_t M = static_cast<int32_t>(a.shape[a.ndim - 2]);
-    const int32_t K = static_cast<int32_t>(a.shape[a.ndim - 1]);
-    const int32_t N = static_cast<int32_t>(b.shape[b.ndim - 1]);
-    const int32_t b0 = out.ndim >= 3 ? static_cast<int32_t>(out.shape[0]) : 1;
-    const int32_t b1 = out.ndim >= 4 ? static_cast<int32_t>(out.shape[1]) : 1;
-    const int32_t total_batches = b0 * b1;
-
-    const int64_t a_batches = a.numel() / (static_cast<int64_t>(M) * K);
-    const int64_t b_batches = b.numel() / (static_cast<int64_t>(K) * N);
-    if ((a_batches != 1 && a_batches != total_batches) ||
-        (b_batches != 1 && b_batches != total_batches)) {
+    // Locate the shared ActivationArena storage
+    const Storage* arena_storage = nullptr;
+    for (const Tensor* node : topo_nodes) {
+      if (node && node->role == TensorRole::Activation && node->op != OpType::None &&
+          !IsViewOp(node->op) && node->storage) {
+        arena_storage = node->storage.get();
+        break;
+      }
+    }
+    if (arena_storage && !EnsureDeviceBuffer(dev_arena, arena_storage->nbytes)) {
       return false;
     }
 
-    VkDeviceSize dma_a = 0, dma_b = 0;
-    VkBuffer ba = PrepareInput(a, io_a, dev_a, &dma_a);
-    VkBuffer bb = PrepareInput(b, io_b, dev_b, &dma_b);
-    if (!ba || !bb || !EnsureHostBuffer(io_out, out.nbytes(), /*prefer_cached=*/true) ||
-        !EnsureDeviceBuffer(dev_out, out.nbytes())) {
-      return false;
-    }
+    std::unordered_set<const Tensor*> gpu_valid;
+    std::unordered_set<const Tensor*> host_valid;
 
-    int32_t pc[6] = {M, K, N, (a_batches == 1) ? 0 : (M * K), (b_batches == 1) ? 0 : (K * N),
-                     M * N};
-    VkBuffer bufs[3] = {ba, bb, dev_out.buffer};
-    if (!DispatchWithDma(pipe_matmul, bufs, pc, sizeof(pc), DivUp(static_cast<uint32_t>(N), 16),
-                         DivUp(static_cast<uint32_t>(M), 16), static_cast<uint32_t>(total_batches),
-                         dma_a, dma_b, out.nbytes())) {
-      return false;
-    }
-    std::memcpy(out.data_as<float>(), io_out.mapped, out.nbytes());
-    return true;
-  }
-
-  bool ExecConv1D(Tensor& out, bool transposed) {
-    const Tensor& x = *out.inputs[0];
-    const Tensor& w = *out.inputs[1];
-    const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
-    if (!IsContigF32(out)) return false;
-
-    VkDeviceSize dma_x = 0, dma_w = 0, dma_b = 0;
-    VkBuffer bx = PrepareInput(x, io_a, dev_a, &dma_x);
-    VkBuffer bw = PrepareInput(w, io_b, dev_b, &dma_w);
-    VkBuffer bb = b ? PrepareInput(*b, io_bias, io_bias, &dma_b) : dummy_buf.buffer;
-    if (!bx || !bw || !bb || !EnsureHostBuffer(io_out, out.nbytes(), /*prefer_cached=*/true) ||
-        !EnsureDeviceBuffer(dev_out, out.nbytes())) {
-      return false;
-    }
-
-    const int32_t N = static_cast<int32_t>(x.shape[0]);
-    const int32_t Cin = static_cast<int32_t>(x.shape[1]);
-    const int32_t Lin = static_cast<int32_t>(x.shape[2]);
-    const int32_t Cout = static_cast<int32_t>(out.shape[1]);
-    const int32_t K = static_cast<int32_t>(w.shape[2]);
-    const int32_t Lout = static_cast<int32_t>(out.shape[2]);
-
-    int32_t pc[11] = {
-        N,
-        Cin,
-        Lin,
-        Cout,
-        K,
-        Lout,
-        out.params.i[0],
-        out.params.i[1],
-        transposed ? out.params.i[3] : out.params.i[2],
-        transposed ? out.params.i[4] : out.params.i[3],
-        b ? 1 : 0,
+    auto ensure_host_inputs = [&](const Tensor* node) -> bool {
+      bool need_flush = false;
+      for (Tensor* in : node->inputs) {
+        if (!in) continue;
+        Tensor* root = const_cast<Tensor*>(TraceRoot(in));
+        if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+            !host_valid.count(root)) {
+          if (!ScheduleReadback(root)) return false;
+          host_valid.insert(root);
+          need_flush = true;
+        }
+      }
+      if (need_flush && !FlushBatch()) return false;
+      return true;
     };
 
-    VkBuffer bufs[4] = {bx, bw, bb, dev_out.buffer};
-    ComputePipeline& pipe = transposed ? pipe_conv_t1d : pipe_conv1d;
-    if (!DispatchWithDma(pipe, bufs, pc, sizeof(pc), DivUp(static_cast<uint32_t>(Lout), 64),
-                         DivUp(static_cast<uint32_t>(Cout), 4), static_cast<uint32_t>(N), dma_x,
-                         dma_w, out.nbytes())) {
-      return false;
+    for (Tensor* node : topo_nodes) {
+      if (!node || node->op == OpType::None) continue;
+      if (IsViewOp(node->op)) {
+        const Tensor* root = TraceRoot(node);
+        if (root && gpu_valid.count(root) && IsContigF32(*node) &&
+            (node->byte_offset % min_ssbo_align) == 0) {
+          gpu_valid.insert(node);
+        }
+        if (root && host_valid.count(root)) {
+          host_valid.insert(node);
+        }
+        continue;
+      }
+
+      // Note: if any input is a non-contiguous view of a GPU-valid tensor, pull root to host first
+      bool has_noncontig_gpu_input = false;
+      for (Tensor* in : node->inputs) {
+        if (!in) continue;
+        const Tensor* root = TraceRoot(in);
+        if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+            !host_valid.count(root) &&
+            (!IsContigF32(*in) || (in->byte_offset % min_ssbo_align) != 0)) {
+          has_noncontig_gpu_input = true;
+        }
+      }
+      if (has_noncontig_gpu_input) {
+        if (!ensure_host_inputs(node)) return false;
+      }
+      if (batch_active && (upload_cursor > upload_stage.size / 2 ||
+                           scratch_cursor > dev_scratch.size / 2)) {
+        if (!FlushBatch()) return false;
+      }
+
+      if (TryRecordGpuOp(*node, arena_storage, gpu_valid)) {
+        gpu_valid.insert(node);
+        host_valid.erase(node);
+        continue;
+      }
+
+      // CPU fallback op: sync any GPU-only inputs to host, run fallback, mark host_valid.
+      if (!ensure_host_inputs(node)) return false;
+      if (!fallback->ExecuteOp(*node)) return false;
+      host_valid.insert(node);
+      gpu_valid.erase(node);
     }
-    std::memcpy(out.data_as<float>(), io_out.mapped, out.nbytes());
-    return true;
-  }
 
-  bool ExecConv2D(Tensor& out, bool transposed) {
-    const Tensor& x = *out.inputs[0];
-    const Tensor& w = *out.inputs[1];
-    const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
-    if (!IsContigF32(out)) return false;
-
-    VkDeviceSize dma_x = 0, dma_w = 0, dma_b = 0;
-    VkBuffer bx = PrepareInput(x, io_a, dev_a, &dma_x);
-    VkBuffer bw = PrepareInput(w, io_b, dev_b, &dma_w);
-    VkBuffer bb = b ? PrepareInput(*b, io_bias, io_bias, &dma_b) : dummy_buf.buffer;
-    if (!bx || !bw || !bb || !EnsureHostBuffer(io_out, out.nbytes(), /*prefer_cached=*/true) ||
-        !EnsureDeviceBuffer(dev_out, out.nbytes())) {
-      return false;
+    // Ensure the final graph output is synced back to host memory for the caller.
+    Tensor* final_out = topo_nodes.back();
+    if (final_out) {
+      Tensor* root = const_cast<Tensor*>(TraceRoot(final_out));
+      if (root && root->storage.get() == arena_storage && gpu_valid.count(root) &&
+          !host_valid.count(root)) {
+        if (!ScheduleReadback(root)) return false;
+      }
     }
-
-    const int32_t N = static_cast<int32_t>(x.shape[0]);
-    const int32_t Cin = static_cast<int32_t>(x.shape[1]);
-    const int32_t Hin = static_cast<int32_t>(x.shape[2]);
-    const int32_t Win = static_cast<int32_t>(x.shape[3]);
-    const int32_t Cout = static_cast<int32_t>(out.shape[1]);
-    const int32_t KH = static_cast<int32_t>(w.shape[2]);
-    const int32_t KW = static_cast<int32_t>(w.shape[3]);
-    const int32_t Hout = static_cast<int32_t>(out.shape[2]);
-    const int32_t Wout = static_cast<int32_t>(out.shape[3]);
-
-    int32_t pc[17] = {
-        N,   Cin, Hin,  Win,  Cout, KH, KW, Hout, Wout,
-        out.params.i[0],
-        out.params.i[1],
-        out.params.i[2],
-        out.params.i[3],
-        transposed ? out.params.i[6] : out.params.i[4],
-        transposed ? out.params.i[7] : out.params.i[5],
-        transposed ? out.params.i[8] : out.params.i[6],
-        b ? 1 : 0,
-    };
-
-    VkBuffer bufs[4] = {bx, bw, bb, dev_out.buffer};
-    ComputePipeline& pipe = transposed ? pipe_conv_t2d : pipe_conv2d;
-    if (!DispatchWithDma(pipe, bufs, pc, sizeof(pc), DivUp(static_cast<uint32_t>(Wout), 16),
-                         DivUp(static_cast<uint32_t>(Hout), 16), static_cast<uint32_t>(N * Cout),
-                         dma_x, dma_w, out.nbytes())) {
-      return false;
-    }
-    std::memcpy(out.data_as<float>(), io_out.mapped, out.nbytes());
-    return true;
+    return FlushBatch();
   }
 };
 
@@ -726,36 +1058,11 @@ bool VulkanBackend::SupportsOp(OpType op) const {
 }
 
 bool VulkanBackend::ExecuteOp(Tensor& out) {
-  if (impl_->ready) {
-    switch (out.op) {
-      case OpType::None:
-      case OpType::ViewReshape:
-      case OpType::ViewTranspose:
-      case OpType::ViewSlice:
-        return true;
-      case OpType::Linear:
-        if (impl_->ExecLinear(out)) return true;
-        break;
-      case OpType::MatMul:
-        if (impl_->ExecMatMul(out)) return true;
-        break;
-      case OpType::Conv1D:
-        if (impl_->ExecConv1D(out, false)) return true;
-        break;
-      case OpType::ConvTranspose1D:
-        if (impl_->ExecConv1D(out, true)) return true;
-        break;
-      case OpType::Conv2D:
-        if (impl_->ExecConv2D(out, false)) return true;
-        break;
-      case OpType::ConvTranspose2D:
-        if (impl_->ExecConv2D(out, true)) return true;
-        break;
-      default:
-        break;
-    }
-  }
-  return impl_->fallback->ExecuteOp(out);
+  return impl_->ExecuteGraphBatched({&out});
+}
+
+bool VulkanBackend::ExecuteGraph(const std::vector<Tensor*>& topo_nodes) {
+  return impl_->ExecuteGraphBatched(topo_nodes);
 }
 
 }  // namespace rvc::rt
