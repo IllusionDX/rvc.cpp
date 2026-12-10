@@ -46,6 +46,7 @@ add_library(rvc_core
   src/dsp/f0.cpp
   src/model/rvc_models.cpp
   src/model/retrieval_index.cpp
+  src/models/hubert.cpp
   src/pipeline/offline_pipeline.cpp
   src/pipeline/rvc_c_api.cpp
 )
