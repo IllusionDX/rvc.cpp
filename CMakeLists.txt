@@ -129,6 +129,7 @@ add_library(rvc_core
   src/core/resampler.cpp
   src/core/stft.cpp
   src/dsp/f0.cpp
+  src/dsp/audio_post.cpp
   src/model/rvc_models.cpp
   src/model/retrieval_index.cpp
   src/models/hubert.cpp
