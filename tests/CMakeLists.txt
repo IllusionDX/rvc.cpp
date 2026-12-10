@@ -31,6 +31,13 @@ target_compile_definitions(test_rmvpe PRIVATE
 )
 add_test(NAME rmvpe COMMAND test_rmvpe)
 
+add_executable(test_synthesizer test_synthesizer.cpp)
+target_link_libraries(test_synthesizer PRIVATE rvc_core)
+target_compile_definitions(test_synthesizer PRIVATE
+  RVC_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+)
+add_test(NAME synthesizer COMMAND test_synthesizer)
+
 if(RVC_WITH_FAISS AND TARGET faiss)
   add_executable(test_retrieval test_retrieval.cpp)
   target_link_libraries(test_retrieval PRIVATE rvc_core)
@@ -48,5 +55,8 @@ if(RVC_WITH_FAISS AND TARGET faiss)
     add_custom_command(TARGET test_rmvpe POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_rmvpe>")
+    add_custom_command(TARGET test_synthesizer POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${RVC_OPENBLAS_DIR}/bin/libopenblas.dll" "$<TARGET_FILE_DIR:test_synthesizer>")
   endif()
 endif()
