@@ -6,6 +6,16 @@
 
 #include "core/log.h"
 
+#ifdef RVC_WITH_MINIAUDIO
+#define MA_NO_DEVICE_IO
+#define MA_NO_ENCODING
+#define MA_NO_ENGINE
+#define MA_NO_NODE_GRAPH
+#define MA_NO_GENERATION
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+#endif
+
 namespace rvc {
 namespace {
 
@@ -69,8 +79,30 @@ bool LoadWav(const std::string& path, Audio* out) {
                                  std::istreambuf_iterator<char>());
   if (data.size() < 12 || std::memcmp(data.data(), "RIFF", 4) != 0 ||
       std::memcmp(data.data() + 8, "WAVE", 4) != 0) {
+#ifdef RVC_WITH_MINIAUDIO
+    ma_decoder_config dec_cfg = ma_decoder_config_init(ma_format_f32, 1, 0);
+    ma_decoder dec;
+    if (ma_decoder_init_file(path.c_str(), &dec_cfg, &dec) != MA_SUCCESS) {
+      RVC_ERROR("failed to decode audio file: %s", path.c_str());
+      return false;
+    }
+    out->sample_rate = static_cast<int>(dec.outputSampleRate);
+    out->samples.clear();
+    float chunk[4096];
+    for (;;) {
+      ma_uint64 frames_read = 0;
+      ma_result res = ma_decoder_read_pcm_frames(&dec, chunk, 4096, &frames_read);
+      if (frames_read > 0) {
+        out->samples.insert(out->samples.end(), chunk, chunk + frames_read);
+      }
+      if (res != MA_SUCCESS || frames_read < 4096) break;
+    }
+    ma_decoder_uninit(&dec);
+    return !out->samples.empty();
+#else
     RVC_ERROR("not a RIFF/WAVE file: %s", path.c_str());
     return false;
+#endif
   }
 
   int channels = 1;

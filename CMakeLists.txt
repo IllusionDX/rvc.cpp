@@ -71,6 +71,11 @@ if(RVC_WITH_FAISS AND TARGET faiss)
   target_compile_definitions(rvc_core PUBLIC RVC_WITH_FAISS=1)
 endif()
 
+if(DEFINED RVC_MINIAUDIO_INCLUDE)
+  target_include_directories(rvc_core PRIVATE "${RVC_MINIAUDIO_INCLUDE}")
+  target_compile_definitions(rvc_core PRIVATE RVC_WITH_MINIAUDIO=1)
+endif()
+
 add_executable(rvc_cli src/app/cli_offline.cpp)
 target_link_libraries(rvc_cli PRIVATE rvc_core)
 

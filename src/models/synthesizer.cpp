@@ -68,7 +68,7 @@ SynthesizerConfig SynthesizerConfig::ForRvc(int version, int sample_rate, bool u
     c.upsample_kernels[0] = 24; c.upsample_kernels[1] = 20; c.upsample_kernels[2] = 4; c.upsample_kernels[3] = 4;
   } else if (sample_rate == 32000) {
     c.upsample_rates[0] = 10; c.upsample_rates[1] = 8; c.upsample_rates[2] = 2; c.upsample_rates[3] = 2;
-    c.upsample_kernels[0] = 16; c.upsample_kernels[1] = 16; c.upsample_kernels[2] = 4; c.upsample_kernels[3] = 4;
+    c.upsample_kernels[0] = 20; c.upsample_kernels[1] = 16; c.upsample_kernels[2] = 4; c.upsample_kernels[3] = 4;
   } else {
     c.upsample_rates[0] = 10; c.upsample_rates[1] = 10; c.upsample_rates[2] = 2; c.upsample_rates[3] = 2;
     c.upsample_kernels[0] = 16; c.upsample_kernels[1] = 16; c.upsample_kernels[2] = 4; c.upsample_kernels[3] = 4;
@@ -104,6 +104,12 @@ bool SynthesizerModel::Load(const std::string& checkpoint_path, const Synthesize
   if (const auto* rel_k = ckpt_.Find("enc_p.encoder.attn_layers.0.emb_rel_k")) {
     if (rel_k->ndim == 3) {
       cfg_.window_size = static_cast<int>((rel_k->shape[1] - 1) / 2);
+    }
+  }
+  // Infer exact upsample kernel sizes from dec.ups.{i}.weight if present.
+  for (int i = 0; i < 4; ++i) {
+    if (const auto* up_w = ckpt_.Find("dec.ups." + std::to_string(i) + ".weight")) {
+      if (up_w->ndim == 3) cfg_.upsample_kernels[i] = static_cast<int>(up_w->shape[2]);
     }
   }
 
