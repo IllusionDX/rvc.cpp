@@ -10,6 +10,7 @@
 
 #include "core/common.h"
 #include "core/resampler.h"
+#include "dsp/audio_post.h"
 #include "model/retrieval_index.h"
 #include "models/hubert.h"
 #include "models/rmvpe.h"
@@ -73,23 +74,52 @@ void MedianFilterF0(std::vector<float>* f0, int radius) {
 bool RunRvcPipeline16k(rvc_context_t* ctx, const float* pcm_16k, size_t n_16k,
                        const rvc_infer_params_t& p, std::vector<float>* out_pcm,
                        std::string* err) {
+  // 1. Pre-filtering: peak guard + 5th-order 48 Hz high-pass Butterworth (removes DC & rumble)
+  std::vector<float> filtered(pcm_16k, pcm_16k + n_16k);
+  float peak = 0.0f;
+  for (float s : filtered) peak = std::max(peak, std::fabs(s));
+  if (peak > 1.0f) {
+    const float inv = 1.0f / peak;
+    for (float& s : filtered) s *= inv;
+  }
+  rvc::dsp::ApplyHighPassButterworth(&filtered, 16000, 48.0);
+
+  // 2. ContentVec / HuBERT features (50 Hz)
   rvc::rt::Tensor features;
-  if (!ctx->hubert.Forward(pcm_16k, n_16k, *ctx->backend, &features, err)) {
+  if (!ctx->hubert.Forward(filtered.data(), filtered.size(), *ctx->backend, &features, err)) {
     return false;
   }
 
+  // Save pre-retrieval copy when voiceless protect is active
+  rvc::rt::Tensor features0;
+  const bool use_protect =
+      (ctx->config.use_f0 != 0) && ctx->retrieval.loaded() && (p.index_rate > 0.0f) &&
+      (p.protect < 0.5f);
+  if (use_protect) {
+    std::vector<int64_t> dims(features.shape, features.shape + features.ndim);
+    features0 = rvc::rt::Tensor::CreateHost(rvc::rt::DType::F32, dims,
+                                            rvc::rt::TensorRole::Activation, "feats0");
+    std::memcpy(features0.data_as<float>(), features.data_as<float>(), features.nbytes());
+  }
+
+  // 3. FAISS retrieval blending
   if (ctx->retrieval.loaded() && p.index_rate > 0.0f) {
     ctx->retrieval.Retrieve(features.data_as<float>(), static_cast<int>(features.shape[1]),
                             static_cast<int>(features.shape[2]), p.index_rate, /*k=*/8);
   }
 
+  // 4. RMVPE F0 extraction (100 Hz) + median filter + pitch shift + voiceless protect
   std::vector<float> f0_100hz;
   if (ctx->config.use_f0) {
-    if (!ctx->rmvpe.EstimateF0(pcm_16k, n_16k, *ctx->backend, &f0_100hz, 0.03f, err)) {
+    if (!ctx->rmvpe.EstimateF0(filtered.data(), filtered.size(), *ctx->backend, &f0_100hz, 0.03f,
+                               err)) {
       return false;
     }
     if (p.filter_radius >= 1.0f) {
       MedianFilterF0(&f0_100hz, static_cast<int>(p.filter_radius));
+    }
+    if (use_protect) {
+      rvc::dsp::ApplyVoicelessProtect(&features, features0, f0_100hz, p.protect);
     }
     if (std::fabs(p.pitch_shift_semitones) > 1e-6f) {
       const float ratio = std::pow(2.0f, p.pitch_shift_semitones / 12.0f);
@@ -99,9 +129,19 @@ bool RunRvcPipeline16k(rvc_context_t* ctx, const float* pcm_16k, size_t n_16k,
     }
   }
 
-  return ctx->synthesizer.Synthesize(features, ctx->config.use_f0 ? &f0_100hz : nullptr,
-                                     ctx->config.speaker_id, p.noise_scale, p.rng_seed,
-                                     *ctx->backend, out_pcm, err);
+  // 5. Synthesis via SynthesizerTrn / NSF-HiFiGAN
+  if (!ctx->synthesizer.Synthesize(features, ctx->config.use_f0 ? &f0_100hz : nullptr,
+                                   ctx->config.speaker_id, p.noise_scale, p.rng_seed, *ctx->backend,
+                                   out_pcm, err)) {
+    return false;
+  }
+
+  // 6. RMS volume envelope matching (suppresses vocoder noise floor during quiet/silent passages)
+  if (p.rms_mix_rate < 1.0f - 1e-5f) {
+    rvc::dsp::ApplyRmsEnvelopeMatch(filtered.data(), filtered.size(), out_pcm,
+                                    ctx->config.sample_rate, p.rms_mix_rate);
+  }
+  return true;
 }
 
 }  // namespace

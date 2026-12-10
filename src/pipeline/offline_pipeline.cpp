@@ -47,6 +47,8 @@ int RunOffline(const OfflineOptions& opts) {
   rvc_infer_params_default(&params);
   params.pitch_shift_semitones = opts.pitch_shift;
   params.index_rate = opts.index_rate;
+  params.rms_mix_rate = opts.rms_mix_rate;
+  params.protect = opts.protect;
   params.noise_scale = opts.noise_scale;
 
   float* out_pcm = nullptr;

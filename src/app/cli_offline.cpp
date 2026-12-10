@@ -18,6 +18,8 @@ void Usage() {
                "  --rmvpe <path>       RMVPE pitch checkpoint (.pt)\n"
                "  --index <path>       optional FAISS retrieval index (.index)\n"
                "  --index-rate <f>     FAISS blend weight 0..1 (default 0.0)\n"
+               "  --protect <f>        voiceless consonant protect 0..0.5 (default 0.33)\n"
+               "  --rms-mix <f>        RMS envelope mix 0..1 (default 0.25)\n"
                "  --pitch <f>          pitch shift in semitones (default 0)\n"
                "  --sr <n>             model sample rate: 32000, 40000, 48000 (default 40000)\n"
                "  --rvc-version <1|2>  RVC architecture version (default 2)\n"
@@ -58,6 +60,10 @@ int main(int argc, char** argv) {
       opts.models.feature_index = value("--index");
     } else if (arg == "--index-rate") {
       opts.index_rate = std::strtof(value("--index-rate").c_str(), nullptr);
+    } else if (arg == "--protect") {
+      opts.protect = std::strtof(value("--protect").c_str(), nullptr);
+    } else if (arg == "--rms-mix") {
+      opts.rms_mix_rate = std::strtof(value("--rms-mix").c_str(), nullptr);
     } else if (arg == "--pitch") {
       opts.pitch_shift = std::strtof(value("--pitch").c_str(), nullptr);
     } else if (arg == "--sr") {
