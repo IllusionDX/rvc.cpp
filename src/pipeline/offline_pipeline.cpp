@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/resampler.h"
 #include "core/wav.h"
+#include "io/model_hub.h"
 #include "rvc.h"
 
 namespace rvc {
@@ -25,6 +26,27 @@ int RunOffline(const OfflineOptions& opts) {
     return 0;
   }
 
+  std::string hubert_path = opts.models.content_encoder;
+  std::string rmvpe_path = opts.models.pitch_estimator;
+  std::string hub_err;
+
+  if (hubert_path.empty()) {
+    if (!io::EnsureBaseModel(io::BaseModelKind::Hubert, opts.cache_dir, opts.auto_download,
+                             &hubert_path, &hub_err)) {
+      RVC_ERROR("failed to resolve HuBERT base model: %s", hub_err.c_str());
+      return 1;
+    }
+    RVC_INFO("using HuBERT: %s", hubert_path.c_str());
+  }
+  if (opts.use_f0 && rmvpe_path.empty()) {
+    if (!io::EnsureBaseModel(io::BaseModelKind::Rmvpe, opts.cache_dir, opts.auto_download,
+                             &rmvpe_path, &hub_err)) {
+      RVC_ERROR("failed to resolve RMVPE base model: %s", hub_err.c_str());
+      return 1;
+    }
+    RVC_INFO("using RMVPE: %s", rmvpe_path.c_str());
+  }
+
   rvc_model_config_t cfg;
   rvc_model_config_default(&cfg);
   cfg.version = (opts.version == 1) ? RVC_VERSION_V1 : RVC_VERSION_V2;
@@ -33,8 +55,8 @@ int RunOffline(const OfflineOptions& opts) {
   cfg.speaker_id = opts.speaker_id;
   cfg.backend = static_cast<rvc_backend_kind_t>(opts.backend);
   cfg.num_threads = opts.num_threads;
-  cfg.hubert_path = opts.models.content_encoder.c_str();
-  cfg.rmvpe_path = opts.models.pitch_estimator.c_str();
+  cfg.hubert_path = hubert_path.c_str();
+  cfg.rmvpe_path = rmvpe_path.c_str();
   cfg.generator_path = opts.models.generator.c_str();
   cfg.index_path = opts.models.feature_index.empty() ? nullptr : opts.models.feature_index.c_str();
 

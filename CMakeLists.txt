@@ -116,16 +116,21 @@ if(RVC_WITH_VULKAN)
   endif()
 endif()
 
-# Layer 1.5: Native PyTorch .pth loader (ZIP + minimal Pickle VM, no Python/torch).
+# Layer 1.5: Native PyTorch .pth loader (ZIP + minimal Pickle VM, no Python/torch)
+# + HuggingFace base model cache/downloader.
 add_library(rvc_io
   src/io/zip_reader.cpp
   src/io/pickle_vm.cpp
   src/io/pth_loader.cpp
+  src/io/model_hub.cpp
 )
 target_include_directories(rvc_io PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
 )
 target_link_libraries(rvc_io PUBLIC rvc_rt)
+if(WIN32)
+  target_link_libraries(rvc_io PRIVATE winhttp)
+endif()
 
 # Layer 2: DSP, FAISS retrieval, RVC models, pipeline, and public C11 API.
 add_library(rvc_core

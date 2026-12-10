@@ -104,7 +104,8 @@ Useful CMake options:
 
 ```bash
 rvc-cli --version
-rvc-cli --input in.mp3 --output out.wav --hubert hubert.bin --rmvpe rmvpe.pt --model model.pth --index model.index --sr 40000
+# Base models (HuBERT + RMVPE) are auto-downloaded from HuggingFace on first run if omitted:
+rvc-cli --input in.mp3 --output out.wav --model model.pth --index model.index --index-rate 0.5 --sr 32000
 ```
 
 ## Licensing
