@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/resampler.h"
 #include "core/wav.h"
+#include "rvc.h"
 
 namespace rvc {
 
@@ -12,19 +13,58 @@ int RunOffline(const OfflineOptions& opts) {
 
   const double seconds =
       input.sample_rate > 0 ? static_cast<double>(input.samples.size()) / input.sample_rate : 0.0;
-  RVC_INFO("input duration: %.2f s @ %d Hz", seconds, input.sample_rate);
+  RVC_INFO("input duration: %.2f s @ %d Hz (%zu samples)", seconds, input.sample_rate,
+           input.samples.size());
 
   const bool dsp_only = opts.resample_only || opts.models.generator.empty();
-  if (!dsp_only) {
-    RvcModels models;
-    if (!models.Load(opts.models)) {
-      RVC_WARN("model pipeline not available yet; falling back to DSP-only path");
-    }
+  if (dsp_only) {
+    Audio output = Resample(input, opts.output_sample_rate);
+    if (!SaveWav(opts.output_path, output)) return 1;
+    RVC_INFO("wrote %s (%zu frames @ %d Hz)", opts.output_path.c_str(), output.samples.size(),
+             output.sample_rate);
+    return 0;
   }
 
-  // Phase 1 will insert: resample to 16k -> content encoder -> f0 (RMVPE)
-  // -> coarse pitch -> generator -> resample to output rate.
-  Audio output = Resample(input, opts.output_sample_rate);
+  rvc_model_config_t cfg;
+  rvc_model_config_default(&cfg);
+  cfg.version = (opts.version == 1) ? RVC_VERSION_V1 : RVC_VERSION_V2;
+  cfg.sample_rate = opts.output_sample_rate;
+  cfg.use_f0 = opts.use_f0 ? 1 : 0;
+  cfg.speaker_id = opts.speaker_id;
+  cfg.hubert_path = opts.models.content_encoder.c_str();
+  cfg.rmvpe_path = opts.models.pitch_estimator.c_str();
+  cfg.generator_path = opts.models.generator.c_str();
+  cfg.index_path = opts.models.feature_index.empty() ? nullptr : opts.models.feature_index.c_str();
+
+  rvc_context_t* ctx = nullptr;
+  rvc_status_t st = rvc_create(&cfg, &ctx);
+  if (st != RVC_OK) {
+    RVC_ERROR("rvc_create failed: %s", rvc_status_string(st));
+    return 1;
+  }
+
+  rvc_infer_params_t params;
+  rvc_infer_params_default(&params);
+  params.pitch_shift_semitones = opts.pitch_shift;
+  params.index_rate = opts.index_rate;
+  params.noise_scale = opts.noise_scale;
+
+  float* out_pcm = nullptr;
+  size_t out_frames = 0;
+  int32_t out_sr = 0;
+  st = rvc_convert_buffer(ctx, input.samples.data(), input.samples.size(), input.sample_rate,
+                          &params, &out_pcm, &out_frames, &out_sr);
+  if (st != RVC_OK) {
+    RVC_ERROR("rvc_convert_buffer failed: %s (%s)", rvc_status_string(st), rvc_last_error(ctx));
+    rvc_destroy(ctx);
+    return 1;
+  }
+
+  Audio output;
+  output.sample_rate = out_sr;
+  output.samples.assign(out_pcm, out_pcm + out_frames);
+  rvc_free_buffer(out_pcm);
+  rvc_destroy(ctx);
 
   if (!SaveWav(opts.output_path, output)) return 1;
   RVC_INFO("wrote %s (%zu frames @ %d Hz)", opts.output_path.c_str(), output.samples.size(),

@@ -10,15 +10,22 @@ namespace {
 
 void Usage() {
   std::fprintf(stderr,
-               "rvc_cli - offline RVC v2 conversion\n"
-               "usage: rvc_cli --input in.wav --output out.wav [options]\n"
+               "rvc_cli - offline native RVC v2 conversion\n"
+               "usage: rvc_cli --input in.{wav,mp3,flac} --output out.wav [options]\n"
                "options:\n"
-               "  --model <path>     generator model\n"
-               "  --index <path>     retrieval index\n"
-               "  --pitch <n>        pitch shift in semitones (default 0)\n"
-               "  --sr <n>           output sample rate (default 40000)\n"
-               "  --resample-only    skip models, only resample\n"
-               "  --version          print library version\n"
+               "  --model <path>       RVC generator checkpoint (.pth)\n"
+               "  --hubert <path>      HuBERT/ContentVec checkpoint (.bin/.pth)\n"
+               "  --rmvpe <path>       RMVPE pitch checkpoint (.pt)\n"
+               "  --index <path>       optional FAISS retrieval index (.index)\n"
+               "  --index-rate <f>     FAISS blend weight 0..1 (default 0.0)\n"
+               "  --pitch <f>          pitch shift in semitones (default 0)\n"
+               "  --sr <n>             model sample rate: 32000, 40000, 48000 (default 40000)\n"
+               "  --rvc-version <1|2>  RVC architecture version (default 2)\n"
+               "  --speaker <n>        speaker id (default 0)\n"
+               "  --noise-scale <f>    latent noise scale (default 0.66666)\n"
+               "  --no-f0              disable F0 guidance\n"
+               "  --resample-only      skip models, only resample\n"
+               "  --version            print library version\n"
                "  --help\n");
 }
 
@@ -43,12 +50,26 @@ int main(int argc, char** argv) {
       opts.output_path = value("--output");
     } else if (arg == "--model") {
       opts.models.generator = value("--model");
+    } else if (arg == "--hubert") {
+      opts.models.content_encoder = value("--hubert");
+    } else if (arg == "--rmvpe") {
+      opts.models.pitch_estimator = value("--rmvpe");
     } else if (arg == "--index") {
       opts.models.feature_index = value("--index");
+    } else if (arg == "--index-rate") {
+      opts.index_rate = std::strtof(value("--index-rate").c_str(), nullptr);
     } else if (arg == "--pitch") {
-      opts.pitch_shift = std::atoi(value("--pitch").c_str());
+      opts.pitch_shift = std::strtof(value("--pitch").c_str(), nullptr);
     } else if (arg == "--sr") {
       opts.output_sample_rate = std::atoi(value("--sr").c_str());
+    } else if (arg == "--rvc-version") {
+      opts.version = std::atoi(value("--rvc-version").c_str());
+    } else if (arg == "--speaker") {
+      opts.speaker_id = std::atoi(value("--speaker").c_str());
+    } else if (arg == "--noise-scale") {
+      opts.noise_scale = std::strtof(value("--noise-scale").c_str(), nullptr);
+    } else if (arg == "--no-f0") {
+      opts.use_f0 = false;
     } else if (arg == "--resample-only") {
       opts.resample_only = true;
     } else if (arg == "--version" || arg == "-v") {

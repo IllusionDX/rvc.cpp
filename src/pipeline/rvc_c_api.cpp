@@ -1,19 +1,28 @@
 #include "rvc.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
-#include "io/pth_loader.h"
+#include "core/common.h"
+#include "core/resampler.h"
+#include "model/retrieval_index.h"
+#include "models/hubert.h"
+#include "models/rmvpe.h"
+#include "models/synthesizer.h"
 #include "rt/backend.h"
 
 struct rvc_context {
   rvc_model_config_t config;
   std::unique_ptr<rvc::rt::Backend> backend;
-  rvc::io::PthCheckpoint hubert;
-  rvc::io::PthCheckpoint rmvpe;
-  rvc::io::PthCheckpoint generator;
+  rvc::models::HubertModel hubert;
+  rvc::models::RmvpeModel rmvpe;
+  rvc::models::SynthesizerModel synthesizer;
+  rvc::RetrievalIndex retrieval;
   std::string last_error;
 };
 
@@ -36,6 +45,23 @@ rvc::rt::BackendKind ToRtBackend(rvc_backend_kind_t k) {
     default:
       return rvc::rt::BackendKind::CpuRef;
   }
+}
+
+void MedianFilterF0(std::vector<float>* f0, int radius) {
+  if (!f0 || f0->size() < 3 || radius < 1) return;
+  const int n = static_cast<int>(f0->size());
+  std::vector<float> out(static_cast<size_t>(n));
+  std::vector<float> win;
+  win.reserve(static_cast<size_t>(2 * radius + 1));
+  for (int i = 0; i < n; ++i) {
+    win.clear();
+    const int lo = std::max(0, i - radius);
+    const int hi = std::min(n - 1, i + radius);
+    for (int j = lo; j <= hi; ++j) win.push_back((*f0)[static_cast<size_t>(j)]);
+    std::nth_element(win.begin(), win.begin() + static_cast<ptrdiff_t>(win.size() / 2), win.end());
+    out[static_cast<size_t>(i)] = win[win.size() / 2];
+  }
+  *f0 = std::move(out);
 }
 
 }  // namespace
@@ -123,28 +149,34 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
   ctx->backend = rvc::rt::CreateBackend(ToRtBackend(cfg->backend));
   if (!ctx->backend) return RVC_ERR_BACKEND;
 
-  rvc::io::PthLoadOptions load_opts;
-  load_opts.fuse_weight_norm = true;
-  load_opts.cast_float_to_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef);
-
+  const bool cast_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef);
   std::string err;
+
   if (cfg->hubert_path && cfg->hubert_path[0] != '\0') {
-    if (!ctx->hubert.Load(cfg->hubert_path, load_opts, &err)) {
+    const auto hcfg = (cfg->version == RVC_VERSION_V1) ? rvc::models::HubertConfig::ForRvcV1()
+                                                       : rvc::models::HubertConfig::ForRvcV2();
+    if (!ctx->hubert.Load(cfg->hubert_path, hcfg, cast_f32, &err)) {
       return RVC_ERR_IO;
     }
   }
+
   if (cfg->use_f0 && cfg->rmvpe_path && cfg->rmvpe_path[0] != '\0') {
-    if (!ctx->rmvpe.Load(cfg->rmvpe_path, load_opts, &err)) {
+    if (!ctx->rmvpe.Load(cfg->rmvpe_path, rvc::models::RmvpeConfig{}, cast_f32, &err)) {
       return RVC_ERR_IO;
     }
   }
+
   if (cfg->generator_path && cfg->generator_path[0] != '\0') {
-    if (!ctx->generator.Load(cfg->generator_path, load_opts, &err)) {
-      return RVC_ERR_IO;
-    }
-    if (!ctx->generator.ValidateRvcConfig(static_cast<int32_t>(cfg->version), cfg->sample_rate,
-                                          cfg->use_f0, &err)) {
+    const auto scfg = rvc::models::SynthesizerConfig::ForRvc(
+        static_cast<int>(cfg->version), cfg->sample_rate, cfg->use_f0 != 0);
+    if (!ctx->synthesizer.Load(cfg->generator_path, scfg, cast_f32, &err)) {
       return RVC_ERR_FORMAT;
+    }
+  }
+
+  if (cfg->index_path && cfg->index_path[0] != '\0') {
+    if (!ctx->retrieval.Load(cfg->index_path)) {
+      return RVC_ERR_IO;
     }
   }
 
@@ -159,16 +191,89 @@ void rvc_destroy(rvc_context_t* ctx) {
 rvc_status_t rvc_convert_buffer(rvc_context_t* ctx, const float* input_pcm, size_t input_frames,
                                 int32_t input_sample_rate, const rvc_infer_params_t* params,
                                 float** out_pcm, size_t* out_frames, int32_t* out_sample_rate) {
-  (void)input_pcm;
-  (void)input_frames;
-  (void)input_sample_rate;
-  (void)params;
-  (void)out_pcm;
-  (void)out_frames;
-  (void)out_sample_rate;
-  if (!ctx) return RVC_ERR_INVALID_ARG;
-  ctx->last_error = "full offline inference pipeline will be wired in M3-M5";
-  return RVC_ERR_UNSUPPORTED;
+  if (!ctx || !input_pcm || input_frames == 0 || input_sample_rate <= 0 || !out_pcm ||
+      !out_frames || !out_sample_rate) {
+    return RVC_ERR_INVALID_ARG;
+  }
+  *out_pcm = nullptr;
+  *out_frames = 0;
+  *out_sample_rate = 0;
+
+  if (!ctx->hubert.loaded() || !ctx->synthesizer.loaded() ||
+      (ctx->config.use_f0 && !ctx->rmvpe.loaded())) {
+    ctx->last_error = "required models (hubert, synthesizer, and rmvpe if use_f0=1) are not loaded";
+    return RVC_ERR_INVALID_ARG;
+  }
+
+  rvc_infer_params_t p;
+  if (params) {
+    p = *params;
+  } else {
+    rvc_infer_params_default(&p);
+  }
+
+  // 1. Resample input audio to 16 kHz for ContentVec and RMVPE.
+  std::vector<float> pcm_16k;
+  if (input_sample_rate == 16000) {
+    pcm_16k.assign(input_pcm, input_pcm + input_frames);
+  } else {
+    rvc::Audio in_audio;
+    in_audio.sample_rate = input_sample_rate;
+    in_audio.samples.assign(input_pcm, input_pcm + input_frames);
+    rvc::Audio resampled = rvc::Resample(in_audio, 16000);
+    pcm_16k = std::move(resampled.samples);
+  }
+
+  // 2. ContentVec / HuBERT feature extraction (50 Hz).
+  rvc::rt::Tensor features;
+  std::string err;
+  if (!ctx->hubert.Forward(pcm_16k.data(), pcm_16k.size(), *ctx->backend, &features, &err)) {
+    ctx->last_error = err;
+    return RVC_ERR_INTERNAL;
+  }
+
+  // 3. Optional FAISS feature retrieval blending.
+  if (ctx->retrieval.loaded() && p.index_rate > 0.0f) {
+    ctx->retrieval.Retrieve(features.data_as<float>(), static_cast<int>(features.shape[1]),
+                            static_cast<int>(features.shape[2]), p.index_rate, /*k=*/8);
+  }
+
+  // 4. Pitch extraction via RMVPE (100 Hz) + semitone shift + optional median filter.
+  std::vector<float> f0_100hz;
+  if (ctx->config.use_f0) {
+    if (!ctx->rmvpe.EstimateF0(pcm_16k.data(), pcm_16k.size(), *ctx->backend, &f0_100hz, 0.03f,
+                               &err)) {
+      ctx->last_error = err;
+      return RVC_ERR_INTERNAL;
+    }
+    if (p.filter_radius >= 1.0f) {
+      MedianFilterF0(&f0_100hz, static_cast<int>(p.filter_radius));
+    }
+    if (std::fabs(p.pitch_shift_semitones) > 1e-6f) {
+      const float ratio = std::pow(2.0f, p.pitch_shift_semitones / 12.0f);
+      for (float& f : f0_100hz) {
+        if (f > 0.0f) f *= ratio;
+      }
+    }
+  }
+
+  // 5. Synthesis via SynthesizerTrn / NSF-HiFiGAN at model sample rate.
+  std::vector<float> synth_pcm;
+  if (!ctx->synthesizer.Synthesize(features, ctx->config.use_f0 ? &f0_100hz : nullptr,
+                                   ctx->config.speaker_id, p.noise_scale, p.rng_seed, *ctx->backend,
+                                   &synth_pcm, &err)) {
+    ctx->last_error = err;
+    return RVC_ERR_INTERNAL;
+  }
+
+  float* buf = static_cast<float*>(std::malloc(synth_pcm.size() * sizeof(float)));
+  if (!buf) return RVC_ERR_OUT_OF_MEMORY;
+  std::memcpy(buf, synth_pcm.data(), synth_pcm.size() * sizeof(float));
+
+  *out_pcm = buf;
+  *out_frames = synth_pcm.size();
+  *out_sample_rate = ctx->config.sample_rate;
+  return RVC_OK;
 }
 
 void rvc_free_buffer(float* buf) {
@@ -199,7 +304,7 @@ rvc_status_t rvc_stream_push(rvc_stream_t* stream, const float* input_pcm, size_
   (void)input_frames;
   (void)params;
   if (!stream || !stream->ctx) return RVC_ERR_INVALID_ARG;
-  stream->ctx->last_error = "streaming inference will be wired in M6";
+  stream->ctx->last_error = "streaming inference is not yet implemented";
   return RVC_ERR_UNSUPPORTED;
 }
 
