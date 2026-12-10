@@ -8,12 +8,14 @@
 namespace rvc::rt {
 
 enum class BackendKind : uint8_t {
+  Auto = 0,
   CpuRef = 1,
   CpuAvx2 = 2,
-  Vulkan = 3,
-  DirectML = 4,
-  Metal = 5,
-  Cuda = 6,
+  CpuNeon = 3,
+  Vulkan = 4,
+  DirectML = 5,
+  Metal = 6,
+  Cuda = 7,
 };
 
 class Backend {

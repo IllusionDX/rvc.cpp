@@ -48,10 +48,11 @@ typedef enum rvc_backend_kind {
   RVC_BACKEND_AUTO = 0,
   RVC_BACKEND_CPU_REF = 1,
   RVC_BACKEND_CPU_AVX2 = 2,
-  RVC_BACKEND_VULKAN = 3,
-  RVC_BACKEND_DIRECTML = 4,
-  RVC_BACKEND_METAL = 5,
-  RVC_BACKEND_CUDA = 6
+  RVC_BACKEND_CPU_NEON = 3,
+  RVC_BACKEND_VULKAN = 4,
+  RVC_BACKEND_DIRECTML = 5,
+  RVC_BACKEND_METAL = 6,
+  RVC_BACKEND_CUDA = 7
 } rvc_backend_kind_t;
 
 typedef struct rvc_model_config {

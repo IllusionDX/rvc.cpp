@@ -37,13 +37,14 @@ rvc::rt::BackendKind ToRtBackend(rvc_backend_kind_t k) {
   switch (k) {
     case RVC_BACKEND_CPU_REF: return rvc::rt::BackendKind::CpuRef;
     case RVC_BACKEND_CPU_AVX2: return rvc::rt::BackendKind::CpuAvx2;
+    case RVC_BACKEND_CPU_NEON: return rvc::rt::BackendKind::CpuNeon;
     case RVC_BACKEND_VULKAN: return rvc::rt::BackendKind::Vulkan;
     case RVC_BACKEND_DIRECTML: return rvc::rt::BackendKind::DirectML;
     case RVC_BACKEND_METAL: return rvc::rt::BackendKind::Metal;
     case RVC_BACKEND_CUDA: return rvc::rt::BackendKind::Cuda;
     case RVC_BACKEND_AUTO:
     default:
-      return rvc::rt::BackendKind::CpuAvx2;
+      return rvc::rt::BackendKind::Auto;
   }
 }
 
@@ -150,7 +151,8 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
   if (!ctx->backend) return RVC_ERR_BACKEND;
 
   const bool cast_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef ||
-                         ctx->backend->kind() == rvc::rt::BackendKind::CpuAvx2);
+                         ctx->backend->kind() == rvc::rt::BackendKind::CpuAvx2 ||
+                         ctx->backend->kind() == rvc::rt::BackendKind::CpuNeon);
   std::string err;
 
   if (cfg->hubert_path && cfg->hubert_path[0] != '\0') {
