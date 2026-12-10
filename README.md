@@ -102,8 +102,8 @@ Useful CMake options:
 ## CLI
 
 ```bash
-rvc_cli --version
-rvc_cli --input in.wav --output out.wav --model model.pth --index model.index --sr 40000
+rvc-cli --version
+rvc-cli --input in.mp3 --output out.wav --hubert hubert.bin --rmvpe rmvpe.pt --model model.pth --index model.index --sr 40000
 ```
 
 ## Licensing

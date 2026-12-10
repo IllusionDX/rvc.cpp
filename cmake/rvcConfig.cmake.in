@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(@RVC_OPENMP_ENABLED@)
+  find_dependency(OpenMP)
+endif()
+if(@RVC_VULKAN_ENABLED@)
+  find_dependency(Vulkan)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/rvcTargets.cmake")
+
+check_required_components(rvc)
