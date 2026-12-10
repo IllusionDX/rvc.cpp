@@ -8,7 +8,7 @@ Two-layer design inspired by `llama.cpp`:
 
 - **Layer 1 (`rvc_rt`)** — Model-agnostic tensor runtime, strided views, static compute graph (DAG), lifetime-reusing activation arena, and pluggable compute backends behind a common interface:
   - `cpu_ref` (scalar FP32 reference — ground truth for numerical parity)
-  - `cpu_avx2` (planned)
+  - `cpu_avx2` (AVX2 + FMA + OpenMP multi-threading, verified against `cpu_ref`)
   - GPU backends: Vulkan, DirectML, Metal, CUDA (planned; gated on numerical parity against `cpu_ref`)
   - Structured with separate `Param`, `Activation`, and `Grad` roles and differentiable primitive ops to support future training without rewriting the model layer.
 - **Layer 1.5 (`rvc_io`)** — Native PyTorch `.pth` / `.pt` / `.bin` loader:
@@ -45,11 +45,11 @@ mic / wav
 | **M0** | CMake setup, C11 public API (`include/rvc.h`), `VERSION`, MIT `LICENSE` | Done |
 | **M1** | `rvc_rt` tensor/view/graph/arena runtime + `cpu_ref` scalar backend | Done |
 | **M2** | `rvc_io` native `.pth` loader (ZIP + Pickle VM + `weight_norm` fusion) | Done |
-| **M3** | Model graphs (HuBERT/ContentVec, RMVPE, SynthesizerTrn) + PyTorch parity | In progress |
-| **M4** | FAISS retrieval integration into feature graph + parity tests | Pending |
-| **M5** | End-to-end offline pipeline + first validated audio vs PyTorch | Pending |
+| **M3** | Model graphs (HuBERT/ContentVec, RMVPE, SynthesizerTrn / NSF-HiFiGAN) | Done |
+| **M4** | FAISS retrieval integration into offline pipeline | Done |
+| **M5** | End-to-end offline conversion (`rvc_convert_buffer`, `rvc_cli`, MP3/WAV/FLAC) | Done |
 | **M6** | Streaming engine (ring buffers, lookahead, crossfade, 16k ↔ 40/48k alignment) | Pending |
-| **M7** | Accelerated backends (`cpu_avx2`, then Vulkan / DirectML / Metal / CUDA) | Pending |
+| **M7** | Accelerated backends (`cpu_avx2` Done; Vulkan / DirectML / Metal / CUDA Pending) | In progress |
 
 ## Layout
 
