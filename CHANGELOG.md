@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-10
+
+### Added
+- **Vulkan Compute GPU backend** (`src/rt/backends/gpu_vulkan/`) with 6 GLSL 450 compute shaders (`linear`, `matmul`, `conv1d`, `conv_transpose1d`, `conv2d`, `conv_transpose2d`) compiled to SPIR-V via `glslc` and embedded via pure CMake (`cmake/EmbedSpv.cmake`).
+- `DEVICE_LOCAL` VRAM weight caching, `DEVICE_LOCAL` activation staging, and `HOST_CACHED` readback buffers in `VulkanBackend`, achieving faster-than-real-time end-to-end RVC v2 conversion.
+- **ARM NEON + OpenMP backend** (`src/rt/backends/cpu_neon/`) for Apple Silicon, ARM64 Linux, and Android, plus `RVC_BACKEND_CPU_NEON` and automatic host selection in `BackendKind::Auto`.
+- Cross-platform **GitHub Actions CI** (`.github/workflows/ci.yml`) building and verifying `test_backend_parity` on Linux x64 (AVX2), Windows x64 (MSVC AVX2), and macOS ARM64 (Apple Silicon NEON).
+- `CHANGELOG.md`.
+
+## [0.2.0] - 2026-12-10
+
+### Added
+- **ContentVec / HuBERT** encoder graph (`src/models/hubert.{h,cpp}`) supporting both RVC v2 (12 layers, 768-dim) and RVC v1 (9 layers + `final_proj`, 256-dim).
+- **RMVPE** pitch estimator (`src/models/rmvpe.{h,cpp}`) with HTK/Slaney 128-bin log-Mel spectrogram, DeepUnet, 3×3 output CNN, BiGRU, and 360-bin cent decoder.
+- **SynthesizerTrn / NSF-HiFiGAN** vocoder (`src/models/synthesizer.{h,cpp}`) with VITS relative-position `TextEncoder`, reverse WaveNet `ResidualCouplingBlock`, `SourceModuleHnNSF`, and 32k/40k/48k upsampling.
+- End-to-end offline conversion pipeline wired through `rvc_convert_buffer` and `rvc_cli` with FAISS retrieval blending and native MP3/FLAC/WAV decoding via `miniaudio`.
+- **AVX2 + FMA + OpenMP CPU backend** (`src/rt/backends/cpu_avx2/`) with numerical parity tests against `cpu_ref` (`max_abs_err <= 7.63e-6`).
+
+## [0.1.0] - 2026-12-10
+
+### Added
+- Two-layer native C/C++ architecture (`rvc_rt` + `rvc_io` + `rvc_core`) replacing `ncnn`.
+- Tensor runtime with strided zero-copy views, DAG compute graph, lifetime-reusing activation arena, separate `Param`/`Activation`/`Grad` roles, and scalar FP32 `cpu_ref` reference backend.
+- Direct PyTorch `.pth` / `.pt` / `.bin` loader (`ZipReader` + minimal `PickleVM` + `PthCheckpoint`) with optional `weight_norm` fusion (both legacy `weight_g`/`weight_v` and PyTorch 2.x `parametrizations.weight.original0`/`original1`).
+- Public C11 API header (`include/rvc.h`), `VERSION`, MIT `LICENSE`, `CONTRIBUTING.md`, and `AGENTS.md`.

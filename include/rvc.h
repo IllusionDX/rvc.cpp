@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define RVC_API_VERSION_MAJOR 0
-#define RVC_API_VERSION_MINOR 2
+#define RVC_API_VERSION_MINOR 3
 #define RVC_API_VERSION_PATCH 0
 
 typedef enum rvc_status {
