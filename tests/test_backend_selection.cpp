@@ -142,18 +142,32 @@ int main() {
   CheckCAvailability(BackendKind::CpuNeon);
   CheckCAvailability(BackendKind::CpuRef);
 
-  // Auto always resolves, and any discarded higher-priority probe is recorded.
+  // Auto always resolves. If it reports discarded candidates, every higher-priority kind must
+  // have been probed unavailable (the reference backend is last, so reasons may be present even
+  // when it is legitimately selected after every accelerated candidate fails its probe).
   {
     std::string err;
     std::string reasons;
     auto auto_backend = CreateBackend(BackendKind::Auto, &err, &reasons);
     ExpectTrue(auto_backend != nullptr, "auto", "auto returned null");
     ExpectTrue(err.empty(), "auto", "auto left an error: " + err);
-    if (auto_backend && !reasons.empty()) {
-      ExpectTrue(auto_backend->kind() != BackendKind::CpuRef || IsAvailable(BackendKind::Cuda) ||
-                     IsAvailable(BackendKind::Vulkan) || IsAvailable(BackendKind::CpuAvx2) ||
-                     IsAvailable(BackendKind::CpuNeon),
-                 "auto", "auto reports discarded backends but chose the reference backend");
+    if (auto_backend) {
+      const BackendKind chosen = auto_backend->kind();
+      ExpectTrue(IsAvailable(chosen), "auto", "auto returned an unavailable backend");
+      // Every kind ahead of the chosen one in capability order must be unavailable.
+      const BackendKind order[] = {BackendKind::Cuda, BackendKind::Vulkan, BackendKind::CpuAvx2,
+                                   BackendKind::CpuNeon, BackendKind::CpuRef};
+      for (const BackendKind k : order) {
+        if (k == chosen) break;
+        ExpectTrue(!IsAvailable(k), BackendKindName(k),
+                   "auto skipped an available higher-priority backend");
+      }
+      // And the recorded discards must name exactly those unavailable predecessors.
+      for (const BackendKind k : order) {
+        if (k == chosen) break;
+        ExpectTrue(reasons.find(BackendKindName(k)) != std::string::npos, "auto",
+                   std::string("auto reason missing '") + BackendKindName(k) + "': " + reasons);
+      }
     }
   }
 

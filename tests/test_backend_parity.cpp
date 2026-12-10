@@ -4,7 +4,12 @@
 #include <vector>
 
 #include "rt/backend.h"
+#include "rt/backends/cpu_avx2/cpu_avx2_backend.h"
+#include "rt/backends/cpu_neon/cpu_neon_backend.h"
 #include "rt/backends/gpu_cuda/cuda_backend.h"
+#ifdef RVC_WITH_VULKAN
+#include "rt/backends/gpu_vulkan/vulkan_backend.h"
+#endif
 #include "rt/graph.h"
 #include "rt/tensor.h"
 
@@ -144,16 +149,26 @@ void RunBackendSuite(BackendKind kind) {
 }  // namespace
 
 int main() {
+  // Skip (not run) any suite whose backend is unavailable: explicit kind construction does not
+  // fall back any more, so querying an unavailable backend returns null.
 #if defined(__aarch64__) || defined(__ARM_NEON) || defined(_M_ARM64)
-  RunBackendSuite(BackendKind::CpuNeon);
+  if (CpuNeonBackend::IsAvailable()) RunBackendSuite(BackendKind::CpuNeon);
+  else std::printf("SKIP cpu_neon parity (unavailable)\n");
 #else
-  RunBackendSuite(BackendKind::CpuAvx2);
+  if (CpuAvx2Backend::IsAvailable()) RunBackendSuite(BackendKind::CpuAvx2);
+  else std::printf("SKIP cpu_avx2 parity (unavailable)\n");
 #endif
 #ifdef RVC_WITH_VULKAN
-  RunBackendSuite(BackendKind::Vulkan);
+  if (VulkanBackend::IsAvailable()) {
+    RunBackendSuite(BackendKind::Vulkan);
+  } else {
+    std::printf("SKIP vulkan parity (unavailable)\n");
+  }
 #endif
   if (CudaBackend::IsAvailable()) {
     RunBackendSuite(BackendKind::Cuda);
+  } else {
+    std::printf("SKIP cuda parity (unavailable)\n");
   }
 
   if (g_failures == 0) {
