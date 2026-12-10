@@ -43,6 +43,11 @@ class RingBuffer {
                           read_.load(std::memory_order_acquire));
   }
 
+  void reset() {
+    read_.store(0, std::memory_order_release);
+    write_.store(0, std::memory_order_release);
+  }
+
  private:
   std::vector<float> buf_;
   std::size_t mask_;
