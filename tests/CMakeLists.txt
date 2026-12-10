@@ -6,6 +6,10 @@ add_executable(test_resampler test_resampler.cpp)
 target_link_libraries(test_resampler PRIVATE rvc_core)
 add_test(NAME resampler COMMAND test_resampler)
 
+add_executable(test_streaming test_streaming.cpp)
+target_link_libraries(test_streaming PRIVATE rvc_core)
+add_test(NAME streaming COMMAND test_streaming)
+
 add_executable(test_rt_ops test_rt_ops.cpp)
 target_link_libraries(test_rt_ops PRIVATE rvc_rt)
 add_test(NAME rt_ops COMMAND test_rt_ops)

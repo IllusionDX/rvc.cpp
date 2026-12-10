@@ -135,6 +135,7 @@ add_library(rvc_core
   src/models/rmvpe.cpp
   src/models/synthesizer.cpp
   src/pipeline/offline_pipeline.cpp
+  src/pipeline/stream_engine.cpp
   src/pipeline/rvc_c_api.cpp
 )
 add_library(rvc::rvc ALIAS rvc_core)

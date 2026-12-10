@@ -50,7 +50,7 @@ mic / wav
 | **M3** | Model graphs (HuBERT/ContentVec, RMVPE, SynthesizerTrn / NSF-HiFiGAN) | Done |
 | **M4** | FAISS retrieval integration into offline pipeline | Done |
 | **M5** | End-to-end offline conversion (`rvc_convert_buffer`, `rvc_cli`, MP3/WAV/FLAC) | Done |
-| **M6** | Streaming engine (ring buffers, lookahead, crossfade, 16k ↔ 40/48k alignment) | Pending |
+| **M6** | Streaming engine (ring buffers, lookahead, SOLA crossfade, 16k ↔ 32/40/48k alignment) | Done |
 | **M7** | Accelerated backends (`cpu_avx2`, `cpu_neon`, `vulkan` Done; CUDA / Metal / DirectML Pending) | In progress |
 
 ## Layout
