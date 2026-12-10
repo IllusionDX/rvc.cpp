@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -38,6 +39,13 @@ struct rvc_stream {
 };
 
 namespace {
+
+// Failures that happen before a context exists (rvc_create) still need a readable reason, so the
+// thread keeps the last message and rvc_last_error(NULL) returns it.
+thread_local std::string g_last_thread_error;
+
+const char* LastThreadError() { return g_last_thread_error.c_str(); }
+void SetThreadError(const std::string& message) { g_last_thread_error = message; }
 
 bool RunRvcPipeline16k(rvc_context_t* ctx, const float* pcm_16k, size_t n_16k,
                        const rvc_infer_params_t& p, std::vector<float>* out_pcm,
@@ -221,11 +229,40 @@ const char* rvc_status_string(rvc_status_t status) {
 }
 
 const char* rvc_last_error(const rvc_context_t* ctx) {
-  return (ctx && !ctx->last_error.empty()) ? ctx->last_error.c_str() : "";
+  if (ctx && !ctx->last_error.empty()) return ctx->last_error.c_str();
+  return LastThreadError();
+}
+
+const char* rvc_active_backend_name(const rvc_context_t* ctx) {
+  return (ctx && ctx->backend) ? ctx->backend->name() : "";
+}
+
+int32_t rvc_backend_available(rvc_backend_kind_t backend, char* err, size_t err_capacity) {
+  if (err && err_capacity > 0) err[0] = '\0';
+  std::string reason;
+  std::string discarded;
+  const auto kind = ToRtBackend(backend);
+  auto probe = rvc::rt::CreateBackend(kind, &reason, &discarded);
+  if (probe) {
+    // A successful explicit probe still has to be reported as its own kind; Auto resolves to one.
+    if (backend == RVC_BACKEND_AUTO) {
+      if (err && err_capacity > 0) {
+        std::snprintf(err, err_capacity, "%s", probe->name());
+      }
+    }
+    return 1;
+  }
+  const std::string& detail = reason.empty() ? discarded : reason;
+  if (err && err_capacity > 0) std::snprintf(err, err_capacity, "%s", detail.c_str());
+  SetThreadError(detail);
+  return 0;
 }
 
 rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) {
-  if (!cfg || !out_ctx) return RVC_ERR_INVALID_ARG;
+  if (!cfg || !out_ctx) {
+    SetThreadError("config and out_ctx must not be null");
+    return RVC_ERR_INVALID_ARG;
+  }
   *out_ctx = nullptr;
 
   auto ctx = std::make_unique<rvc_context>();
@@ -233,8 +270,17 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
 #if defined(_OPENMP)
   if (cfg->num_threads > 0) omp_set_num_threads(cfg->num_threads);
 #endif
-  ctx->backend = rvc::rt::CreateBackend(ToRtBackend(cfg->backend));
-  if (!ctx->backend) return RVC_ERR_BACKEND;
+  const auto requested = ToRtBackend(cfg->backend);
+  std::string backend_err;
+  std::string backend_reasons;
+  ctx->backend = rvc::rt::CreateBackend(requested, &backend_err, &backend_reasons);
+  if (!ctx->backend) {
+    const std::string detail = backend_err.empty() ? backend_reasons : backend_err;
+    ctx->last_error = std::string("requested backend '") + rvc::rt::BackendKindName(requested) +
+                      "' is not available: " + (detail.empty() ? "no reason reported" : detail);
+    SetThreadError(ctx->last_error);
+    return RVC_ERR_BACKEND;
+  }
 
   const bool cast_f32 = (ctx->backend->kind() == rvc::rt::BackendKind::CpuRef ||
                          ctx->backend->kind() == rvc::rt::BackendKind::CpuAvx2 ||
@@ -247,12 +293,16 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
     const auto hcfg = (cfg->version == RVC_VERSION_V1) ? rvc::models::HubertConfig::ForRvcV1()
                                                        : rvc::models::HubertConfig::ForRvcV2();
     if (!ctx->hubert.Load(cfg->hubert_path, hcfg, cast_f32, &err)) {
+      ctx->last_error = std::string("failed to load HuBERT/ContentVec '") + cfg->hubert_path + "': " + err;
+      SetThreadError(ctx->last_error);
       return RVC_ERR_IO;
     }
   }
 
   if (cfg->use_f0 && cfg->rmvpe_path && cfg->rmvpe_path[0] != '\0') {
     if (!ctx->rmvpe.Load(cfg->rmvpe_path, rvc::models::RmvpeConfig{}, cast_f32, &err)) {
+      ctx->last_error = std::string("failed to load RMVPE '") + cfg->rmvpe_path + "': " + err;
+      SetThreadError(ctx->last_error);
       return RVC_ERR_IO;
     }
   }
@@ -261,16 +311,22 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
     const auto scfg = rvc::models::SynthesizerConfig::ForRvc(
         static_cast<int>(cfg->version), cfg->sample_rate, cfg->use_f0 != 0);
     if (!ctx->synthesizer.Load(cfg->generator_path, scfg, cast_f32, &err)) {
+      ctx->last_error =
+          std::string("failed to load generator '") + cfg->generator_path + "': " + err;
+      SetThreadError(ctx->last_error);
       return RVC_ERR_FORMAT;
     }
   }
 
   if (cfg->index_path && cfg->index_path[0] != '\0') {
     if (!ctx->retrieval.Load(cfg->index_path)) {
+      ctx->last_error = std::string("failed to load FAISS index '") + cfg->index_path + "'";
+      SetThreadError(ctx->last_error);
       return RVC_ERR_IO;
     }
   }
 
+  SetThreadError("");
   *out_ctx = ctx.release();
   return RVC_OK;
 }

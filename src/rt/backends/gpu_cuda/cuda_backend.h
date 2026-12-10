@@ -15,6 +15,8 @@ class CudaBackend final : public Backend {
   ~CudaBackend() override;
 
   static bool IsAvailable();
+  // Human-readable cause cached by the availability probe. Empty if the backend is usable.
+  static const char* UnavailableError();
 
   BackendKind kind() const override { return BackendKind::Cuda; }
   const char* name() const override { return "cuda"; }

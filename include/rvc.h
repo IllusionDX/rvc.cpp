@@ -99,7 +99,14 @@ RVC_API void rvc_infer_params_default(rvc_infer_params_t* params);
 RVC_API void rvc_stream_config_default(rvc_stream_config_t* cfg);
 
 RVC_API const char* rvc_status_string(rvc_status_t status);
+/* Detail for the last failure. Pass the context when one exists; pass NULL after a failed
+ * rvc_create (which yields no context) to read the failure of the calling thread. */
 RVC_API const char* rvc_last_error(const rvc_context_t* ctx);
+/* Name of the compute backend actually in use (e.g. "cuda", "vulkan", "cpu_avx2"). */
+RVC_API const char* rvc_active_backend_name(const rvc_context_t* ctx);
+/* Checks whether a backend can be used on this machine. Writes a reason to err (may be NULL) and
+ * returns 1 if usable, 0 otherwise. RVC_BACKEND_AUTO reports the backend Auto would select. */
+RVC_API int32_t rvc_backend_available(rvc_backend_kind_t backend, char* err, size_t err_capacity);
 
 /* Context lifecycle */
 RVC_API rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx);

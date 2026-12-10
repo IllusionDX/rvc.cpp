@@ -22,6 +22,10 @@ add_executable(test_backend_parity test_backend_parity.cpp)
 target_link_libraries(test_backend_parity PRIVATE rvc_rt)
 add_test(NAME backend_parity COMMAND test_backend_parity)
 
+add_executable(test_backend_selection test_backend_selection.cpp)
+target_link_libraries(test_backend_selection PRIVATE rvc_core rvc_rt)
+add_test(NAME backend_selection COMMAND test_backend_selection)
+
 add_executable(test_pth_loader test_pth_loader.cpp)
 target_link_libraries(test_pth_loader PRIVATE rvc_io rvc_core)
 target_compile_definitions(test_pth_loader PRIVATE
