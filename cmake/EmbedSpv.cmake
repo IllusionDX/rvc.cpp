@@ -1,0 +1,38 @@
+# Pure CMake script to embed a compiled .spv binary as a C++ uint32_t array header.
+# Usage: cmake -DINPUT=foo.spv -DOUTPUT=foo_spv.h -DSYM=kFooSpv -P EmbedSpv.cmake
+
+file(READ "${INPUT}" HEX_CONTENT HEX)
+string(LENGTH "${HEX_CONTENT}" HEX_LEN)
+
+set(OUT_LINES "#pragma once\n#include <cstdint>\n#include <cstddef>\nnamespace rvc::rt::vk_spv {\nstatic const uint32_t ${SYM}[] = {\n")
+
+# Convert little-endian bytes (8 hex chars per uint32_t)
+math(EXPR NUM_WORDS "${HEX_LEN} / 8")
+set(ROW "")
+set(COL 0)
+foreach(IDX RANGE 0 ${NUM_WORDS})
+  if(IDX EQUAL NUM_WORDS)
+    break()
+  endif()
+  math(EXPR POS "${IDX} * 8")
+  string(SUBSTRING "${HEX_CONTENT}" ${POS} 2 B0)
+  math(EXPR P1 "${POS} + 2")
+  string(SUBSTRING "${HEX_CONTENT}" ${P1} 2 B1)
+  math(EXPR P2 "${POS} + 4")
+  string(SUBSTRING "${HEX_CONTENT}" ${P2} 2 B2)
+  math(EXPR P3 "${POS} + 6")
+  string(SUBSTRING "${HEX_CONTENT}" ${P3} 2 B3)
+  string(APPEND ROW "0x${B3}${B2}${B1}${B0}u, ")
+  math(EXPR COL "${COL} + 1")
+  if(COL EQUAL 8)
+    string(APPEND OUT_LINES "  ${ROW}\n")
+    set(ROW "")
+    set(COL 0)
+  endif()
+endforeach()
+if(NOT "${ROW}" STREQUAL "")
+  string(APPEND OUT_LINES "  ${ROW}\n")
+endif()
+string(APPEND OUT_LINES "};\nstatic constexpr size_t ${SYM}_size = sizeof(${SYM});\n} // namespace rvc::rt::vk_spv\n")
+
+file(WRITE "${OUTPUT}" "${OUT_LINES}")
