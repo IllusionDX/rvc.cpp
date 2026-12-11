@@ -31,7 +31,7 @@ jobs:
 
       - name: Install Vulkan and MoltenVK (macOS)
         if: runner.os == 'macOS'
-        run: brew install molten-vk vulkan-loader vulkan-headers shaderc
+        run: brew install molten-vk vulkan-loader vulkan-headers vulkan-tools shaderc
 
       - name: Configure
         env:
@@ -47,4 +47,10 @@ jobs:
         env:
           VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
           VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-        run: ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "MoltenVK ICD: $VK_DRIVER_FILES"
+            ls -l "$VK_DRIVER_FILES" /opt/homebrew/lib/libMoltenVK.dylib || true
+            vulkaninfo --summary || true
+          fi
+          ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
