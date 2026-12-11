@@ -147,7 +147,7 @@ bool MatchBinaryBroadcast(const Tensor& a, const Tensor& b, int32_t* b_div, int3
   return false;
 }
 
-// Portability drivers (MoltenVK): the loader hides them unless the instance declares the
+// Portability drivers (MoltenVK, KosmicKrisp): the loader hides them unless the instance declares the
 // enumeration extension and its flag. No-op on regular drivers that lack the extension.
 void EnablePortabilityEnumeration(VkInstanceCreateInfo* ici) {
   uint32_t ext_count = 0;
