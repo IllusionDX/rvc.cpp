@@ -20,6 +20,11 @@ struct CrepeConfig {
   float cents_per_bin = 20.0f;
   float fmin = 50.0f;    // torchcrepe.postprocess defaults
   float fmax = 2006.0f;  // MAX_FMAX
+  // Replicate torchcrepe's dithered cent table (drawn once per estimator instance, like
+  // the cached weights in weighted_argmax). The centroid uses the probabilities as-is:
+  // torchcrepe's weighted_argmax applies a second sigmoid over already-sigmoided probs,
+  // which is a bug there and is deliberately not reproduced here.
+  bool dither_decode = true;
   float eps = 0.0010000000474974513f;  // BatchNorm eps from the MMdnn conversion
 };
 
@@ -51,6 +56,8 @@ class CrepeModel {
   CrepeConfig cfg_;
   io::PthCheckpoint ckpt_;
   bool loaded_ = false;
+  // Dithered cent table for the centroid (built once at Load when dither_decode is set).
+  std::vector<float> cent_table_;
 };
 
 class PitchEstimatorCrepe final : public IPitchEstimator {

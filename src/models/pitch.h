@@ -19,10 +19,17 @@ const char* PitchMethodName(PitchMethod method);
 // bin b -> 10 * 2^((base_cents + cents_per_bin * b) / 1200), base_cents = 1200*log2(32.70/10).
 // Argmax/weighted-centroid run only over [bin_lo, bin_hi) (out-of-band bins masked, as in
 // torchcrepe.postprocess); returns 0.0f when the in-band peak probability (periodicity) is
-// below threshold.
+// below threshold. When `cent_weights` is non-null it holds per-bin cent values actually used
+// for the centroid (e.g. dithered); otherwise analytic cents are used.
 std::vector<float> DecodeSalience(const float* probs, int64_t n_frames, int64_t n_bins,
                                   float cents_per_bin, double base_cents, float threshold,
-                                  int64_t bin_lo = 0, int64_t bin_hi = -1);
+                                  int64_t bin_lo = 0, int64_t bin_hi = -1,
+                                  const float* cent_weights = nullptr);
+
+// Builds a per-bin cent table for torchcrepe-style decode: analytic cents plus triangular
+// dither U(sum of two uniforms)-1 scaled to +-cents_per_bin, drawn once from `rng` (caller
+// supplies the generator; torchcrepe uses scipy's unseeded triang.rvs).
+std::vector<float> MakeDitheredCentTable(int64_t n_bins, float cents_per_bin, double base_cents);
 
 // Creates a loaded estimator; nullptr + *err on any failure. Never substitutes another method.
 std::unique_ptr<class IPitchEstimator> CreatePitchEstimator(PitchMethod method,

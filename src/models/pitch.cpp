@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 #include "models/crepe.h"
 #include "models/fcpe.h"
@@ -23,7 +24,7 @@ const char* PitchMethodName(PitchMethod method) {
 
 std::vector<float> DecodeSalience(const float* probs, int64_t n_frames, int64_t n_bins,
                                   float cents_per_bin, double base_cents, float threshold,
-                                  int64_t bin_lo, int64_t bin_hi) {
+                                  int64_t bin_lo, int64_t bin_hi, const float* cent_weights) {
   std::vector<float> out(static_cast<size_t>(std::max<int64_t>(n_frames, 0)), 0.0f);
   if (!probs || n_frames <= 0 || n_bins <= 0) return out;
   bin_lo = std::clamp<int64_t>(bin_lo, 0, n_bins);
@@ -45,9 +46,12 @@ std::vector<float> DecodeSalience(const float* probs, int64_t n_frames, int64_t 
     double num = 0.0;
     double den = 0.0;
     for (int64_t b = lo; b <= hi; ++b) {
-      const double cent = base_cents + static_cast<double>(cents_per_bin * static_cast<float>(b));
-      num += static_cast<double>(row[b]) * cent;
-      den += static_cast<double>(row[b]);
+      const double cent = cent_weights
+                              ? static_cast<double>(cent_weights[b])
+                              : base_cents + static_cast<double>(cents_per_bin * static_cast<float>(b));
+      const double pv = static_cast<double>(row[b]);
+      num += pv * cent;
+      den += pv;
     }
     if (den > 0.0) {
       const double cent = num / den;
@@ -55,6 +59,23 @@ std::vector<float> DecodeSalience(const float* probs, int64_t n_frames, int64_t 
     }
   }
   return out;
+}
+
+std::vector<float> MakeDitheredCentTable(int64_t n_bins, float cents_per_bin,
+                                         double base_cents) {
+  std::vector<float> table(static_cast<size_t>(std::max<int64_t>(n_bins, 0)));
+  if (n_bins <= 0) return table;
+  // Unseeded RNG mirroring scipy.stats.triang.rvs(c=0.5, loc=-cpb, scale=2*cpb): one draw
+  // per bin, sum of two uniforms minus 1 gives the triangular law on [-1, 1].
+  std::mt19937_64 rng{std::random_device{}()};
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  for (int64_t b = 0; b < n_bins; ++b) {
+    const double u = uni(rng) + uni(rng) - 1.0;
+    table[static_cast<size_t>(b)] =
+        static_cast<float>(base_cents + cents_per_bin * static_cast<double>(b) +
+                           u * cents_per_bin);
+  }
+  return table;
 }
 
 std::unique_ptr<IPitchEstimator> CreatePitchEstimator(PitchMethod method,

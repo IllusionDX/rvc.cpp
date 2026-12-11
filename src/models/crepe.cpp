@@ -43,6 +43,13 @@ bool CrepeModel::Load(const std::string& checkpoint_path, const CrepeConfig& cfg
   const int64_t out1 = conv1_w->shape[0];
   method_ = (out1 >= 512) ? PitchMethod::CrepeFull : PitchMethod::CrepeTiny;
 
+  // torchcrepe builds its dithered cent table once per process (cached on the function);
+  // mirror that here: one draw per estimator instance, reused for every EstimateF0 call.
+  cent_table_.clear();
+  if (cfg_.dither_decode) {
+    cent_table_ = MakeDitheredCentTable(cfg_.n_bins, cfg_.cents_per_bin, 1997.3794084376191);
+  }
+
   loaded_ = true;
   return true;
 }
@@ -160,7 +167,8 @@ bool CrepeModel::EstimateF0(const float* pcm_16k, size_t num_samples, rt::Backen
   const int64_t bin_hi =
       static_cast<int64_t>(std::ceil((1200.0 * std::log2(cfg_.fmax / 10.0) - kBaseCents) / cpb));
   *out_f0 = DecodeSalience(x->data_as<float>(), n_frames, cfg_.n_bins, cfg_.cents_per_bin,
-                           kBaseCents, threshold, bin_lo, bin_hi);
+                           kBaseCents, threshold, bin_lo, bin_hi,
+                           cent_table_.empty() ? nullptr : cent_table_.data());
   return true;
 }
 
