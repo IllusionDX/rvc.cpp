@@ -36,8 +36,8 @@ jobs:
       - name: Configure
         env:
           VULKAN_SDK: ${{ runner.os == 'macOS' && '/opt/homebrew' || '' }}
-          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
       - name: Build
@@ -45,6 +45,6 @@ jobs:
 
       - name: Run unit and backend parity tests
         env:
-          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
         run: ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
