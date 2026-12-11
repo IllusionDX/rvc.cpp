@@ -43,14 +43,20 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
+      - name: Diagnose Vulkan loader (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VK_ICD_FILENAMES: /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
+          VK_DRIVER_FILES: /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
+        run: |
+          echo "MoltenVK ICD: $VK_DRIVER_FILES"
+          ls -l "$VK_DRIVER_FILES" /opt/homebrew/lib/libMoltenVK.dylib || true
+          VK_LOADER_DEBUG=all vulkaninfo --summary || true
+
       - name: Run unit and backend parity tests
         env:
           VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
           VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-        run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            echo "MoltenVK ICD: $VK_DRIVER_FILES"
-            ls -l "$VK_DRIVER_FILES" /opt/homebrew/lib/libMoltenVK.dylib || true
-            vulkaninfo --summary || true
-          fi
-          ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
+          VK_LOADER_DEBUG: ${{ runner.os == 'macOS' && 'error,warn' || '' }}
+        run: ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
