@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-11
+
+### Added
+- **Multiple native pitch estimators** behind the shared `IPitchEstimator` interface, selectable via the C API (`rvc_f0_method_t` + `pitch_path`) and the CLI (`--f0-method`/`--pitch-model`): **SwiftF0** (native port of the official ONNX graph), **FCPE** (conv-only `CFNaiveMelPE`), and **CREPE tiny/full** (official torchcrepe weights, with torchcrepe's dithered cent table replicated; the second sigmoid in its `weighted_argmax` is a bug there and is deliberately not reproduced). RMVPE keeps its existing model behind a thin adapter. All emit F0 at 100 Hz.
+- **Runtime ops** required by the new graphs: `SiLU`, `GLU`, `ReduceMax`, `ReduceMean`, `MaxPool2D` (CPU ref; AVX2/NEON where applicable).
+
+### Changed
+- **HuggingFace model hub now follows the official Hub contract** (`src/io/model_hub.{h,cpp}`): downloads use a pinned revision (`e6d0c1a1...`) instead of floating `main`, authenticate with `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / the token file when present, verify the blob SHA-256 (the `X-Linked-ETag`) instead of byte size alone, resolve from the standard HF hub cache (`HF_HUB_CACHE` / `HF_HOME/hub`) shared with Python tools, and write downloads back in the same HF layout (content-addressed blobs + snapshots + `refs/main`). The previous rvc cache directory is still read as a fallback. On POSIX the download no longer goes through a shell command string (`fork`/`execvp` with the token passed via environment).
+- `core/stft` FFT uses direct trig twiddles instead of a recurrence, removing a ~1e-5 magnitude floor in empty bins after log-mel compression.
+
 ## [0.3.2] - 2026-12-10
 
 ### Added

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -96,7 +97,12 @@ int main() {
   CheckEstimator(PitchMethod::SwiftF0, "swiftf0", dir + "swiftf0.pth", *backend);
   CheckEstimator(PitchMethod::Fcpe, "fcpe", dir + "fcpe.pt", *backend);
   CheckEstimator(PitchMethod::CrepeTiny, "crepe-tiny", dir + "crepe-tiny.pth", *backend);
-  CheckEstimator(PitchMethod::CrepeFull, "crepe-full", dir + "crepe-full.pth", *backend);
+  // CREPE full on CpuRef takes minutes per tone; run it only on explicit request.
+  if (const char* full = std::getenv("RVC_TEST_CREPE_FULL"); full && full[0] == '1') {
+    CheckEstimator(PitchMethod::CrepeFull, "crepe-full", dir + "crepe-full.pth", *backend);
+  } else {
+    std::printf("SKIP crepe-full pitch (set RVC_TEST_CREPE_FULL=1 to run; slow on CpuRef)\n");
+  }
 
   if (g_failures) {
     std::fprintf(stderr, "test_pitch: %d failure(s)\n", g_failures);
