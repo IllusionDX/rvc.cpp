@@ -47,6 +47,10 @@ target_compile_definitions(test_rmvpe PRIVATE
 )
 add_test(NAME rmvpe COMMAND test_rmvpe)
 
+add_executable(test_model_hub test_model_hub.cpp)
+target_link_libraries(test_model_hub PRIVATE rvc_io)
+add_test(NAME model_hub COMMAND test_model_hub)
+
 add_executable(test_pitch test_pitch.cpp)
 target_link_libraries(test_pitch PRIVATE rvc_core)
 target_compile_definitions(test_pitch PRIVATE
