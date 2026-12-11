@@ -178,6 +178,9 @@ struct CudaApi {
 };
 
 static const char* kCudaKernelsSrc = R"CUDA(
+// NVRTC does not see <math_constants.h>; define +inf ourselves.
+#define RVC_INF_F __int_as_float(0x7f800000)
+
 extern "C" {
 
 __global__ void add_bias_2d(float* Y, const float* B, int M, int N) {
@@ -343,6 +346,7 @@ __global__ void unary_kernel(const float* X, float* Y, int count, int op_id, flo
   else if (op_id == 6) y = expf(x);
   else if (op_id == 7) y = logf(x);
   else if (op_id == 8) y = fminf(fmaxf(x, p0), p1);
+  else if (op_id == 9) y = x / (1.0f + expf(-x));
   Y[i] = y;
 }
 
@@ -359,6 +363,279 @@ __global__ void binary_kernel(const float* A, const float* B, float* Y,
   else if (op_id == 2) y = a * b;
   else if (op_id == 3) y = a / b;
   Y[i] = y;
+}
+
+// Small shape/stride metadata is passed by value as kernel parameters (no device
+// uploads). Must match the host-side RvcI4 layout.
+struct RvcI4 { int v[4]; };
+
+__global__ void glu_kernel(const float* X, float* Y, int count, int axis,
+                           RvcI4 odims_, RvcI4 ostrides_, RvcI4 istrides_) {
+  const int* odims = odims_.v;
+  const int* ostrides = ostrides_.v;
+  const int* istrides = istrides_.v;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int in_base = 0;
+  #pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const int c = (i / ostrides[d]) % odims[d];
+    in_base += c * istrides[d];
+  }
+  const int half = odims[axis];
+  const float gate = 1.0f / (1.0f + expf(-X[in_base + half * istrides[axis]]));
+  Y[i] = X[in_base] * gate;
+}
+
+__global__ void reduce_kernel(const float* X, float* Y, int count, int axis, int is_max,
+                              int red, RvcI4 odims_, RvcI4 ostrides_, RvcI4 istrides_) {
+  const int* odims = odims_.v;
+  const int* ostrides = ostrides_.v;
+  const int* istrides = istrides_.v;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int base = 0;
+  #pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const int c = (i / ostrides[d]) % odims[d];
+    base += c * istrides[d];
+  }
+  float best = -RVC_INF_F;
+  float sum = 0.0f;
+  const int step = istrides[axis];
+  for (int r = 0; r < red; ++r) {
+    const float v = X[base + r * step];
+    if (is_max) {
+      best = fmaxf(best, v);
+    } else {
+      sum += v;
+    }
+  }
+  Y[i] = is_max ? best : (sum / static_cast<float>(red));
+}
+
+__global__ void maxpool2d_kernel(const float* X, float* Y, int count,
+                                 int N, int C, int Hin, int Win, int Hout, int Wout,
+                                 int kh, int kw, int sh, int sw, int ph, int pw) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int ow = i % Wout;
+  const int oh = (i / Wout) % Hout;
+  const int c = (i / (Wout * Hout)) % C;
+  const int n = i / (Wout * Hout * C);
+  float best = -RVC_INF_F;
+  for (int ki = 0; ki < kh; ++ki) {
+    const int ih = oh * sh - ph + ki;
+    if (ih < 0 || ih >= Hin) continue;
+    for (int kj = 0; kj < kw; ++kj) {
+      const int iw = ow * sw - pw + kj;
+      if (iw < 0 || iw >= Win) continue;
+      const int idx = ((n * C + c) * Hin + ih) * Win + iw;
+      best = fmaxf(best, X[idx]);
+    }
+  }
+  Y[i] = best;
+}
+
+__global__ void concat_kernel(const float* X, float* Y, int count, int axis,
+                              int axis_offset, RvcI4 dims_, RvcI4 ostrides_) {
+  const int* dims = dims_.v;
+  const int* ostrides = ostrides_.v;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int rem = i;
+  int out_idx = 0;
+  #pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    int c = (dims[d] > 0) ? (rem % dims[d]) : 0;
+    rem = (dims[d] > 0) ? (rem / dims[d]) : 0;
+    if (d == axis) c += axis_offset;
+    out_idx += c * ostrides[d];
+  }
+  Y[out_idx] = X[i];
+}
+
+__device__ __forceinline__ int reflect_idx_cu(int idx, int n) {
+  if (n <= 1) return 0;
+  while (idx < 0 || idx >= n) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n) idx = 2 * n - 2 - idx;
+  }
+  return idx;
+}
+
+__global__ void pad_kernel(const float* X, float* Y, int count, int mode, float pad_val,
+                           RvcI4 in_dims_, RvcI4 out_dims_, RvcI4 pad_left_,
+                           RvcI4 in_strides_) {
+  const int* in_dims = in_dims_.v;
+  const int* out_dims = out_dims_.v;
+  const int* pad_left = pad_left_.v;
+  const int* in_strides = in_strides_.v;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int rem = i;
+  int in_idx = 0;
+  bool oob = false;
+  #pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    const int c = (out_dims[d] > 0) ? (rem % out_dims[d]) : 0;
+    rem = (out_dims[d] > 0) ? (rem / out_dims[d]) : 0;
+    int ic = c - pad_left[d];
+    if (ic < 0 || ic >= in_dims[d]) {
+      if (mode == 1) {
+        ic = reflect_idx_cu(ic, in_dims[d]);
+      } else {
+        oob = true;
+      }
+    }
+    in_idx += ic * in_strides[d];
+  }
+  Y[i] = oob ? pad_val : X[in_idx];
+}
+
+__global__ void flip_kernel(const float* X, float* Y, int count, int axis, int dim,
+                            RvcI4 dims_, RvcI4 istrides_) {
+  const int* dims = dims_.v;
+  const int* istrides = istrides_.v;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int rem = i;
+  int in_idx = 0;
+  #pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    int c = (dims[d] > 0) ? (rem % dims[d]) : 0;
+    rem = (dims[d] > 0) ? (rem / dims[d]) : 0;
+    if (d == axis) c = dim - 1 - c;
+    in_idx += c * istrides[d];
+  }
+  Y[i] = X[in_idx];
+}
+
+__global__ void upsample1d_kernel(const float* X, float* Y, int count, int scale,
+                                  int last_dim) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int outer = i / (last_dim * scale);
+  const int last_c = (i / scale) % last_dim;
+  Y[i] = X[outer * last_dim + last_c];
+}
+
+__global__ void softmax_kernel(const float* X, float* Y, int outer_count, int axis,
+                               int dim, RvcI4 dims_, RvcI4 istrides_) {
+  const int* dims = dims_.v;
+  const int* istrides = istrides_.v;
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= outer_count) return;
+  int base = 0;
+  int rem = row;
+  #pragma unroll
+  for (int d = 3; d >= 0; --d) {
+    const int od = (d == axis) ? 1 : dims[d];
+    const int c = (od > 0) ? (rem % od) : 0;
+    rem = (od > 0) ? (rem / od) : 0;
+    base += c * istrides[d];
+  }
+  const int step = istrides[axis];
+  float mx = -RVC_INF_F;
+  for (int k = 0; k < dim; ++k) mx = fmaxf(mx, X[base + k * step]);
+  float sum = 0.0f;
+  for (int k = 0; k < dim; ++k) sum += expf(X[base + k * step] - mx);
+  const float inv = 1.0f / sum;
+  for (int k = 0; k < dim; ++k) {
+    const int idx = base + k * step;
+    Y[idx] = expf(X[idx] - mx) * inv;
+  }
+}
+
+__global__ void layernorm_kernel(const float* X, const float* W, const float* B,
+                                 float* Y, int outer_count, int D, float eps,
+                                 int has_w, int has_b) {
+  __shared__ float red[256];
+  const int row = blockIdx.x;
+  if (row >= outer_count) return;
+  const int tid = threadIdx.x;
+  const int base = row * D;
+  float s = 0.0f;
+  for (int k = tid; k < D; k += blockDim.x) s += X[base + k];
+  const float mean = block_sum_256(s, red) / static_cast<float>(D);
+  float v = 0.0f;
+  for (int k = tid; k < D; k += blockDim.x) {
+    const float d = X[base + k] - mean;
+    v += d * d;
+  }
+  const float var = block_sum_256(v, red) / static_cast<float>(D);
+  const float inv_std = 1.0f / sqrtf(var + eps);
+  for (int k = tid; k < D; k += blockDim.x) {
+    float y = (X[base + k] - mean) * inv_std;
+    if (has_w) y *= W[k];
+    if (has_b) y += B[k];
+    Y[base + k] = y;
+  }
+}
+
+// Block-wide sum over 256 threads (blockDim.x must be 256).
+__device__ float block_sum_256(float v, float* red) {
+  const int tid = threadIdx.x;
+  red[tid] = v;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  const float total = red[0];
+  __syncthreads();
+  return total;
+}
+
+// One block per (n, group): cooperative two-pass reduction (mean, then centered
+// variance), then the block normalizes its group. O(numel) total work.
+__global__ void groupnorm_kernel(const float* X, const float* W, const float* B,
+                                 float* Y, int C, int D23, int num_groups,
+                                 int c_per_group, int group_numel, float eps,
+                                 int has_w, int has_b) {
+  __shared__ float red[256];
+  const int n = blockIdx.x / num_groups;
+  const int g = blockIdx.x % num_groups;
+  const int base = (n * C + g * c_per_group) * D23;  // group is contiguous
+  float s = 0.0f;
+  for (int t = threadIdx.x; t < group_numel; t += blockDim.x) s += X[base + t];
+  const float mean = block_sum_256(s, red) / static_cast<float>(group_numel);
+  float v = 0.0f;
+  for (int t = threadIdx.x; t < group_numel; t += blockDim.x) {
+    const float d = X[base + t] - mean;
+    v += d * d;
+  }
+  const float var = block_sum_256(v, red) / static_cast<float>(group_numel);
+  const float inv_std = 1.0f / sqrtf(var + eps);
+  for (int t = threadIdx.x; t < group_numel; t += blockDim.x) {
+    const int c = g * c_per_group + t / D23;
+    const float w = has_w ? W[c] : 1.0f;
+    const float b = has_b ? B[c] : 0.0f;
+    Y[base + t] = (X[base + t] - mean) * inv_std * w + b;
+  }
+}
+
+__global__ void avgpool2d_kernel(const float* X, float* Y, int count,
+                                 int N, int C, int Hin, int Win, int Hout, int Wout,
+                                 int kh, int kw, int sh, int sw, int ph, int pw) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const int ow = i % Wout;
+  const int oh = (i / Wout) % Hout;
+  const int c = (i / (Wout * Hout)) % C;
+  const int n = i / (Wout * Hout * C);
+  float sum = 0.0f;
+  for (int ki = 0; ki < kh; ++ki) {
+    const int ih = oh * sh - ph + ki;
+    if (ih < 0 || ih >= Hin) continue;
+    for (int kj = 0; kj < kw; ++kj) {
+      const int iw = ow * sw - pw + kj;
+      if (iw < 0 || iw >= Win) continue;
+      const int idx = ((n * C + c) * Hin + ih) * Win + iw;
+      sum += X[idx];
+    }
+  }
+  Y[i] = sum / static_cast<float>(kh * kw);  // count_include_pad=True, like cpu_ref
 }
 
 }
@@ -402,6 +679,7 @@ int UnaryOpId(OpType op) {
     case OpType::Exp: return 6;
     case OpType::Log: return 7;
     case OpType::Clamp: return 8;
+    case OpType::SiLU: return 9;
     default: return -1;
   }
 }
@@ -454,12 +732,29 @@ struct CudaBackend::Impl {
   CUfunction fn_bn2d = nullptr;
   CUfunction fn_unary = nullptr;
   CUfunction fn_binary = nullptr;
+  CUfunction fn_glu = nullptr;
+  CUfunction fn_reduce = nullptr;
+  CUfunction fn_maxpool2d = nullptr;
+  CUfunction fn_concat = nullptr;
+  CUfunction fn_pad = nullptr;
+  CUfunction fn_flip = nullptr;
+  CUfunction fn_upsample1d = nullptr;
+  CUfunction fn_softmax = nullptr;
+  CUfunction fn_layernorm = nullptr;
+  CUfunction fn_groupnorm = nullptr;
+  CUfunction fn_avgpool2d = nullptr;
 
   CUdeviceptr dev_arena = 0;
   size_t dev_arena_bytes = 0;
   CUdeviceptr dev_scratch = 0;
   size_t dev_scratch_bytes = 0;
   size_t scratch_cursor = 0;
+  // Per-op scratch bookkeeping: inputs staged by the current op live in
+  // [op_scratch_begin, scratch_cursor) and must not be overwritten or freed
+  // while the op is still being recorded (see AllocScratch).
+  size_t op_scratch_begin = 0;
+  size_t scratch_limit = 0;
+  bool op_scratch_wrapped = false;
   std::unordered_map<const Storage*, CUdeviceptr> param_cache;
 
   std::unique_ptr<Backend> fallback;
@@ -494,6 +789,10 @@ struct CudaBackend::Impl {
     const char* opts[] = {"--use_fast_math"};
     nvrtcResult cres = api.nvrtcCompileProgram(prog, 1, opts);
     if (cres != NVRTC_SUCCESS) {
+      // Never fail silently: a broken kernel string silently demotes CUDA to the
+      // CPU fallback and makes parity tests pass vacuously.
+      std::fprintf(stderr, "[rvc] CUDA: NVRTC kernel compilation failed (%d); using CPU fallback\n",
+                   cres);
       api.nvrtcDestroyProgram(&prog);
       return false;
     }
@@ -511,7 +810,18 @@ struct CudaBackend::Impl {
         api.cuModuleGetFunction(&fn_conv_t2d, mod, "conv_transpose2d_kernel") != CUDA_SUCCESS ||
         api.cuModuleGetFunction(&fn_bn2d, mod, "batchnorm2d_kernel") != CUDA_SUCCESS ||
         api.cuModuleGetFunction(&fn_unary, mod, "unary_kernel") != CUDA_SUCCESS ||
-        api.cuModuleGetFunction(&fn_binary, mod, "binary_kernel") != CUDA_SUCCESS) {
+        api.cuModuleGetFunction(&fn_binary, mod, "binary_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_glu, mod, "glu_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_reduce, mod, "reduce_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_maxpool2d, mod, "maxpool2d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_concat, mod, "concat_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_pad, mod, "pad_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_flip, mod, "flip_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_upsample1d, mod, "upsample1d_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_softmax, mod, "softmax_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_layernorm, mod, "layernorm_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_groupnorm, mod, "groupnorm_kernel") != CUDA_SUCCESS ||
+        api.cuModuleGetFunction(&fn_avgpool2d, mod, "avgpool2d_kernel") != CUDA_SUCCESS) {
       return false;
     }
     return EnsureScratch(16 * 1024 * 1024);
@@ -580,13 +890,8 @@ struct CudaBackend::Impl {
     }
 
     const size_t aligned = (nbytes + 255) & ~size_t(255);
-    if (scratch_cursor + aligned > dev_scratch_bytes) {
-      api.cuStreamSynchronize(stream);
-      scratch_cursor = 0;
-      if (!EnsureScratch(aligned)) return 0;
-    }
-    CUdeviceptr dp = dev_scratch + scratch_cursor;
-    scratch_cursor += aligned;
+    CUdeviceptr dp = AllocScratch(aligned);
+    if (!dp) return 0;
     if (IsContigF32(t)) {
       if (api.cuMemcpyHtoDAsync(dp, t.data_as<float>(), nbytes, stream) != CUDA_SUCCESS) return 0;
     } else {
@@ -599,9 +904,56 @@ struct CudaBackend::Impl {
     return dp;
   }
 
+  // Reserves `aligned` bytes of device scratch for the op being recorded.
+  // Wrapping or growing the ring is only done when it cannot clobber (or free)
+  // inputs this same op already staged; otherwise returns 0 so the op falls
+  // back to CPU instead of reading aliased data.
+  CUdeviceptr AllocScratch(size_t aligned) {
+    const size_t end = scratch_cursor + aligned;
+    if (end <= dev_scratch_bytes && end <= scratch_limit) {
+      CUdeviceptr dp = dev_scratch + scratch_cursor;
+      scratch_cursor = end;
+      return dp;
+    }
+    if (scratch_cursor == op_scratch_begin && !op_scratch_wrapped) {
+      // Nothing staged by this op yet: safe to wrap and/or grow.
+      api.cuStreamSynchronize(stream);
+      if (!EnsureScratch(aligned)) return 0;
+      scratch_cursor = aligned;
+      op_scratch_begin = 0;
+      scratch_limit = dev_scratch_bytes;
+      return dev_scratch;
+    }
+    if (!op_scratch_wrapped && aligned <= op_scratch_begin) {
+      // Wrap below this op's staged region and fence it off for the rest of the op.
+      api.cuStreamSynchronize(stream);
+      op_scratch_wrapped = true;
+      scratch_limit = op_scratch_begin;
+      scratch_cursor = aligned;
+      return dev_scratch;
+    }
+    return 0;
+  }
+
+  // Small shape/stride metadata passed by value as a kernel parameter (matches the
+  // RvcI4 struct in the NVRTC source). Avoids scratch uploads, which could alias
+  // earlier staged inputs of the same op when the scratch ring wraps.
+  struct RvcI4 {
+    int v[4];
+  };
+  static RvcI4 MakeI4(const int* data) {
+    RvcI4 r{};
+    for (int d = 0; d < 4; ++d) r.v[d] = data[d];
+    return r;
+  }
+
   bool TryRunGpuOp(Tensor& out, const Storage* arena_storage,
                    std::unordered_set<const Tensor*>& gpu_valid) {
     if (!IsContigF32(out) || out.storage.get() != arena_storage) return false;
+    if (out.numel() == 0) return false;  // zero-size grids are invalid; let CPU no-op it
+    op_scratch_begin = scratch_cursor;
+    scratch_limit = dev_scratch_bytes;
+    op_scratch_wrapped = false;
     CUdeviceptr d_out = dev_arena + out.byte_offset;
 
     switch (out.op) {
@@ -747,6 +1099,7 @@ struct CudaBackend::Impl {
       case OpType::ReLU:
       case OpType::LeakyReLU:
       case OpType::GELU:
+      case OpType::SiLU:
       case OpType::Sigmoid:
       case OpType::Tanh:
       case OpType::Scale:
@@ -778,6 +1131,285 @@ struct CudaBackend::Impl {
         void* args[] = {&da, &db, &d_out, &count, &op_id, &b_div};
         return api.cuLaunchKernel(fn_binary, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
                                   1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::GLU: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int axis = static_cast<int>(out.params.i[0]);
+        int odims[4] = {1, 1, 1, 1};
+        int istrides[4] = {1, 1, 1, 1};
+        int ostrides[4] = {1, 1, 1, 1};
+        int64_t iacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          odims[d] = static_cast<int>((d == axis) ? dim / 2 : dim);
+          istrides[d] = static_cast<int>(iacc);
+          iacc *= dim;
+        }
+        int64_t oacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          ostrides[d] = static_cast<int>(oacc);
+          oacc *= odims[d];
+        }
+        RvcI4 d_dims = MakeI4(odims);
+        RvcI4 d_ostr = MakeI4(ostrides);
+        RvcI4 d_istr = MakeI4(istrides);
+        int count = static_cast<int>(out.numel());
+        void* args[] = {&dx, &d_out, &count, &axis, &d_dims, &d_ostr, &d_istr};
+        return api.cuLaunchKernel(fn_glu, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::ReduceMax:
+      case OpType::ReduceMean: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int axis = static_cast<int>(out.params.i[0]);
+        int is_max = (out.op == OpType::ReduceMax) ? 1 : 0;
+        int red = static_cast<int>(x.shape[axis]);
+        int odims[4] = {1, 1, 1, 1};
+        int istrides[4] = {1, 1, 1, 1};
+        int ostrides[4] = {1, 1, 1, 1};
+        int64_t iacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          odims[d] = static_cast<int>((d == axis) ? 1 : dim);
+          istrides[d] = static_cast<int>(iacc);
+          iacc *= dim;
+        }
+        int64_t oacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          ostrides[d] = static_cast<int>(oacc);
+          oacc *= odims[d];
+        }
+        RvcI4 d_dims = MakeI4(odims);
+        RvcI4 d_ostr = MakeI4(ostrides);
+        RvcI4 d_istr = MakeI4(istrides);
+        int count = static_cast<int>(out.numel());
+        void* args[] = {&dx, &d_out, &count, &axis, &is_max, &red, &d_dims, &d_ostr, &d_istr};
+        return api.cuLaunchKernel(fn_reduce, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::MaxPool2D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int count = static_cast<int>(out.numel());
+        int N = static_cast<int>(x.shape[0]), C = static_cast<int>(x.shape[1]);
+        int Hin = static_cast<int>(x.shape[2]), Win = static_cast<int>(x.shape[3]);
+        int Hout = static_cast<int>(out.shape[2]), Wout = static_cast<int>(out.shape[3]);
+        int kh = static_cast<int>(out.params.i[0]), kw = static_cast<int>(out.params.i[1]);
+        int sh = static_cast<int>(out.params.i[2]), sw = static_cast<int>(out.params.i[3]);
+        int ph = static_cast<int>(out.params.i[4]), pw = static_cast<int>(out.params.i[5]);
+        void* args[] = {&dx, &d_out, &count, &N, &C, &Hin, &Win, &Hout, &Wout,
+                        &kh, &kw, &sh, &sw, &ph, &pw};
+        return api.cuLaunchKernel(fn_maxpool2d, DivUp(static_cast<unsigned>(count), 256), 1, 1,
+                                  256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::Concat: {
+        // One launch per source tensor, each with its axis offset (mirrors ExecConcat).
+        int axis = static_cast<int>(out.params.i[0]);
+        int ostrides[4] = {1, 1, 1, 1};
+        int64_t oacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t odim = (d < out.ndim) ? out.shape[d] : 1;
+          ostrides[d] = static_cast<int>(oacc);
+          oacc *= odim;
+        }
+        RvcI4 d_ostr = MakeI4(ostrides);
+        int64_t axis_offset = 0;
+        for (const Tensor* in_ptr : out.inputs) {
+          const Tensor& in = *in_ptr;
+          if (in.ndim != out.ndim) return false;
+          if (in.numel() == 0) continue;  // empty slab: zero-size grid is invalid in CUDA
+          CUdeviceptr di = PrepareInput(in, arena_storage, gpu_valid);
+          if (!di) return false;
+          int dims[4] = {1, 1, 1, 1};
+          for (int d = 0; d < 4; ++d) {
+            dims[d] = static_cast<int>((d < in.ndim) ? in.shape[d] : 1);
+          }
+          RvcI4 d_dims = MakeI4(dims);
+          int count = static_cast<int>(in.numel());
+          int offset = static_cast<int>(axis_offset);
+          void* args[] = {&di, &d_out, &count, &axis, &offset, &d_dims, &d_ostr};
+          if (api.cuLaunchKernel(fn_concat, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256,
+                                 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS) {
+            return false;
+          }
+          axis_offset += in.shape[axis];
+        }
+        return true;
+      }
+
+      case OpType::Pad: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        const int num_pairs = static_cast<int>(out.params.i[0]);
+        int mode = static_cast<int>(out.params.i[1]);
+        float pad_val = out.params.f[0];
+        int in_dims[4] = {1, 1, 1, 1};
+        int out_dims[4] = {1, 1, 1, 1};
+        int pad_left[4] = {0, 0, 0, 0};
+        int in_strides[4] = {1, 1, 1, 1};
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          in_dims[d] = static_cast<int>(dim);
+          in_strides[d] = static_cast<int>(acc);
+          acc *= dim;
+        }
+        for (int d = 0; d < 4; ++d) {
+          out_dims[d] = static_cast<int>((d < out.ndim) ? out.shape[d] : 1);
+        }
+        for (int k = 0; k < num_pairs && k < 4; ++k) {
+          const int paxis = static_cast<int>(x.ndim) - 1 - k;
+          pad_left[paxis] = static_cast<int>(out.params.i[2 + 2 * k]);
+        }
+        RvcI4 d_in_dims = MakeI4(in_dims);
+        RvcI4 d_out_dims = MakeI4(out_dims);
+        RvcI4 d_pad_left = MakeI4(pad_left);
+        RvcI4 d_in_strides = MakeI4(in_strides);
+        int count = static_cast<int>(out.numel());
+        void* args[] = {&dx, &d_out, &count, &mode, &pad_val,
+                        &d_in_dims, &d_out_dims, &d_pad_left, &d_in_strides};
+        return api.cuLaunchKernel(fn_pad, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::Flip: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int axis = static_cast<int>(out.params.i[0]);
+        int dim = static_cast<int>(x.shape[axis]);
+        int dims[4] = {1, 1, 1, 1};
+        int istrides[4] = {1, 1, 1, 1};
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t ddim = (d < x.ndim) ? x.shape[d] : 1;
+          dims[d] = static_cast<int>(ddim);
+          istrides[d] = static_cast<int>(acc);
+          acc *= ddim;
+        }
+        RvcI4 d_dims = MakeI4(dims);
+        RvcI4 d_istr = MakeI4(istrides);
+        int count = static_cast<int>(out.numel());
+        void* args[] = {&dx, &d_out, &count, &axis, &dim, &d_dims, &d_istr};
+        return api.cuLaunchKernel(fn_flip, DivUp(static_cast<unsigned>(count), 256), 1, 1, 256, 1,
+                                  1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::UpsampleNearest1D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int scale = static_cast<int>(out.params.i[0]);
+        int last_dim = static_cast<int>(x.shape[x.ndim - 1]);
+        int count = static_cast<int>(out.numel());
+        void* args[] = {&dx, &d_out, &count, &scale, &last_dim};
+        return api.cuLaunchKernel(fn_upsample1d, DivUp(static_cast<unsigned>(count), 256), 1, 1,
+                                  256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::Softmax: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int axis = static_cast<int>(out.params.i[0]);
+        int dim = static_cast<int>(x.shape[axis]);
+        int outer_count = static_cast<int>(out.numel() / dim);
+        int dims[4] = {1, 1, 1, 1};
+        int istrides[4] = {1, 1, 1, 1};
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t ddim = (d < x.ndim) ? x.shape[d] : 1;
+          dims[d] = static_cast<int>(ddim);
+          istrides[d] = static_cast<int>(acc);
+          acc *= ddim;
+        }
+        RvcI4 d_dims = MakeI4(dims);
+        RvcI4 d_istr = MakeI4(istrides);
+        void* args[] = {&dx, &d_out, &outer_count, &axis, &dim, &d_dims, &d_istr};
+        return api.cuLaunchKernel(fn_softmax, DivUp(static_cast<unsigned>(outer_count), 256), 1,
+                                  1, 256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::LayerNorm: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1) return false;
+        const Tensor* w = out.inputs.size() > 1 ? out.inputs[1] : nullptr;
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = w ? PrepareInput(*w, arena_storage, gpu_valid) : 0;
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        if (!dx || (w && !dw) || (b && !db)) return false;
+        int D = static_cast<int>(x.shape[x.ndim - 1]);
+        int outer_count = static_cast<int>(out.numel() / D);
+        float eps = out.params.f[0];
+        int has_w = w ? 1 : 0;
+        int has_b = b ? 1 : 0;
+        void* args[] = {&dx, &dw, &db, &d_out, &outer_count, &D, &eps, &has_w, &has_b};
+        // One 256-thread block per row; see layernorm_kernel.
+        return api.cuLaunchKernel(fn_layernorm, static_cast<unsigned>(outer_count), 1,
+                                  1, 256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::GroupNorm: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 3 && x.ndim != 4) return false;
+        const Tensor* w = out.inputs.size() > 1 ? out.inputs[1] : nullptr;
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        CUdeviceptr dw = w ? PrepareInput(*w, arena_storage, gpu_valid) : 0;
+        CUdeviceptr db = b ? PrepareInput(*b, arena_storage, gpu_valid) : 0;
+        if (!dx || (w && !dw) || (b && !db)) return false;
+        int num_groups = static_cast<int>(out.params.i[0]);
+        if (num_groups <= 0 || x.shape[1] % num_groups != 0) return false;
+        int D23 = static_cast<int>(x.shape[2]) * ((x.ndim == 4) ? static_cast<int>(x.shape[3]) : 1);
+        int c_per_group = static_cast<int>(x.shape[1]) / num_groups;
+        int group_numel = c_per_group * D23;
+        float eps = out.params.f[0];
+        int has_w = w ? 1 : 0;
+        int has_b = b ? 1 : 0;
+        int C = static_cast<int>(x.shape[1]);
+        const unsigned blocks = static_cast<unsigned>(x.shape[0]) * static_cast<unsigned>(num_groups);
+        if (blocks == 0 || group_numel == 0) return false;
+        void* args[] = {&dx, &dw, &db, &d_out, &C, &D23, &num_groups,
+                        &c_per_group, &group_numel, &eps, &has_w, &has_b};
+        // One 256-thread block per (n, group); see groupnorm_kernel.
+        return api.cuLaunchKernel(fn_groupnorm, blocks, 1, 1,
+                                  256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
+      }
+
+      case OpType::AvgPool2D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 4) return false;
+        CUdeviceptr dx = PrepareInput(x, arena_storage, gpu_valid);
+        if (!dx) return false;
+        int count = static_cast<int>(out.numel());
+        int N = static_cast<int>(x.shape[0]), C = static_cast<int>(x.shape[1]);
+        int Hin = static_cast<int>(x.shape[2]), Win = static_cast<int>(x.shape[3]);
+        int Hout = static_cast<int>(out.shape[2]), Wout = static_cast<int>(out.shape[3]);
+        int kh = static_cast<int>(out.params.i[0]), kw = static_cast<int>(out.params.i[1]);
+        int sh = static_cast<int>(out.params.i[2]), sw = static_cast<int>(out.params.i[3]);
+        int ph = static_cast<int>(out.params.i[4]), pw = static_cast<int>(out.params.i[5]);
+        void* args[] = {&dx, &d_out, &count, &N, &C, &Hin, &Win, &Hout, &Wout,
+                        &kh, &kw, &sh, &sw, &ph, &pw};
+        return api.cuLaunchKernel(fn_avgpool2d, DivUp(static_cast<unsigned>(count), 256), 1, 1,
+                                  256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
       }
 
       default:

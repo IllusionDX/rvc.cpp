@@ -1,0 +1,64 @@
+#version 450
+// One workgroup per (n, group): cooperative two-pass reduction (mean, then
+// centered variance) in shared memory, then the same workgroup normalizes the
+// group. Cost is O(numel) instead of O(numel * group_numel).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) readonly buffer InW { float W[]; };
+layout(std430, binding = 2) readonly buffer InB { float B[]; };
+layout(std430, binding = 3) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;       // output elements (unused here, kept for layout stability)
+  int N, C, D2, D3;
+  int num_groups;
+  int c_per_group;
+  int group_numel;
+  float eps;
+  int has_w;
+  int has_b;
+} pc;
+
+shared float red[256];
+
+float BlockSum(float v) {
+  uint tid = gl_LocalInvocationID.x;
+  red[tid] = v;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) red[tid] += red[tid + s];
+    barrier();
+  }
+  float total = red[0];
+  barrier();
+  return total;
+}
+
+void main() {
+  int ng = int(gl_WorkGroupID.x);
+  int n = ng / pc.num_groups;
+  int g = ng % pc.num_groups;
+  int tid = int(gl_LocalInvocationID.x);
+  int d23 = pc.D2 * pc.D3;
+  int base = (n * pc.C + g * pc.c_per_group) * d23;  // group is contiguous
+
+  float s = 0.0;
+  for (int t = tid; t < pc.group_numel; t += 256) s += X[base + t];
+  float mean = BlockSum(s) / float(pc.group_numel);
+
+  float v = 0.0;
+  for (int t = tid; t < pc.group_numel; t += 256) {
+    float d = X[base + t] - mean;
+    v += d * d;
+  }
+  float var = BlockSum(v) / float(pc.group_numel);
+  float inv_std = 1.0 / sqrt(var + pc.eps);
+
+  for (int t = tid; t < pc.group_numel; t += 256) {
+    int c = g * pc.c_per_group + t / d23;
+    float w = (pc.has_w != 0) ? W[c] : 1.0;
+    float b = (pc.has_b != 0) ? B[c] : 0.0;
+    Y[base + t] = (X[base + t] - mean) * inv_std * w + b;
+  }
+}

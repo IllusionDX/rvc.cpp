@@ -1,0 +1,37 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int outer_count; // number of softmax rows (all dims except axis, flattened)
+  int axis;
+  int dim;         // size along axis
+  int dims[4];        // input shape padded to 4
+  int istrides[4];    // input strides, contiguous row-major
+} pc;
+
+void main() {
+  int row = int(gl_GlobalInvocationID.x);
+  if (row >= pc.outer_count) return;
+  // Decode row -> base coordinates (axis coord = 0), then scan the axis.
+  int base = 0;
+  int rem = row;
+  for (int d = 3; d >= 0; --d) {
+    int od = (d == pc.axis) ? 1 : pc.dims[d];
+    int c = (od > 0) ? (rem % od) : 0;
+    rem = (od > 0) ? (rem / od) : 0;
+    base += c * pc.istrides[d];
+  }
+  int step = pc.istrides[pc.axis];
+  float mx = -1.0 / 0.0;
+  for (int k = 0; k < pc.dim; ++k) mx = max(mx, X[base + k * step]);
+  float sum = 0.0;
+  for (int k = 0; k < pc.dim; ++k) sum += exp(X[base + k * step] - mx);
+  float inv = 1.0 / sum;
+  for (int k = 0; k < pc.dim; ++k) {
+    int idx = base + k * step;
+    Y[idx] = exp(X[idx] - mx) * inv;
+  }
+}

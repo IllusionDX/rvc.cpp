@@ -79,6 +79,17 @@ if(RVC_WITH_VULKAN)
       "unary:kUnarySpv"
       "binary:kBinarySpv"
       "batchnorm2d:kBatchNorm2dSpv"
+      "glu:kGluSpv"
+      "reduce:kReduceSpv"
+      "maxpool2d:kMaxpool2dSpv"
+      "concat:kConcatSpv"
+      "pad:kPadSpv"
+      "flip:kFlipSpv"
+      "upsample1d:kUpsample1dSpv"
+      "softmax:kSoftmaxSpv"
+      "layernorm:kLayerNormSpv"
+      "groupnorm:kGroupNormSpv"
+      "avgpool2d:kAvgpool2dSpv"
     )
     set(RVC_VK_GEN_HEADERS "")
     foreach(ITEM ${RVC_VK_SHADERS})

@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;     // output elements
+  int axis;      // reduced axis
+  int is_max;    // 1 = ReduceMax, 0 = ReduceMean
+  int red;       // reduced dimension size
+  ivec4 dims;    // input shape padded to 4 (missing dims = 1)
+  ivec4 strides; // input strides in elements, contiguous row-major
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  // Output shape: dims with `axis` dropped (keepdims collapses it to 1 either way
+  // for indexing purposes, since the reduced coordinate is always 0).
+  int oshape[4];
+  int ostride[4];
+  int acc = 1;
+  for (int d = 3; d >= 0; --d) {
+    oshape[d] = (d == pc.axis) ? 1 : pc.dims[d];
+    ostride[d] = acc;
+    acc *= (d == pc.axis) ? 1 : pc.dims[d];
+  }
+  int base = 0;
+  for (int d = 0; d < 4; ++d) {
+    int c = (i / ostride[d]) % oshape[d];
+    base += c * pc.strides[d];
+  }
+  float best = -1.0 / 0.0;  // -inf
+  float sum = 0.0;
+  int step = pc.strides[pc.axis];
+  for (int r = 0; r < pc.red; ++r) {
+    float v = X[base + r * step];
+    if (pc.is_max != 0) {
+      best = max(best, v);
+    } else {
+      sum += v;
+    }
+  }
+  Y[i] = (pc.is_max != 0) ? best : (sum / float(pc.red));
+}

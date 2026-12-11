@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;
+  int N, C, Hin, Win;
+  int Hout, Wout;
+  int kh, kw, sh, sw, ph, pw;
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  int ow = i % pc.Wout;
+  int oh = (i / pc.Wout) % pc.Hout;
+  int c = (i / (pc.Wout * pc.Hout)) % pc.C;
+  int n = i / (pc.Wout * pc.Hout * pc.C);
+  float best = -1.0 / 0.0;  // -inf
+  for (int ki = 0; ki < pc.kh; ++ki) {
+    int ih = oh * pc.sh - pc.ph + ki;
+    if (ih < 0 || ih >= pc.Hin) continue;
+    for (int kj = 0; kj < pc.kw; ++kj) {
+      int iw = ow * pc.sw - pc.pw + kj;
+      if (iw < 0 || iw >= pc.Win) continue;
+      int idx = ((n * pc.C + c) * pc.Hin + ih) * pc.Win + iw;
+      best = max(best, X[idx]);
+    }
+  }
+  Y[i] = best;
+}

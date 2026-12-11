@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;    // output elements
+  int scale;    // upsample factor along the last axis
+  int last_dim; // input size along the last axis
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  // Row-major: last axis is contiguous. Output index i -> input index by
+  // dividing the last-axis coordinate by scale; all outer coordinates map 1:1.
+  int outer = i / (pc.last_dim * pc.scale);
+  int last_c = (i / pc.scale) % pc.last_dim;
+  int in_idx = outer * pc.last_dim + last_c;
+  Y[i] = X[in_idx];
+}
