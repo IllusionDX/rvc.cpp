@@ -17,7 +17,7 @@ jobs:
             cmake_args: "-DRVC_WITH_FAISS=OFF"
           - name: macOS ARM64 (NEON)
             os: macos-latest
-            cmake_args: "-DRVC_WITH_FAISS=OFF"
+            cmake_args: "-DRVC_WITH_FAISS=OFF -DVulkan_INCLUDE_DIR=/opt/homebrew/include -DVulkan_LIBRARY=/opt/homebrew/lib/libvulkan.dylib"
           - name: Windows x64 (MSVC AVX2)
             os: windows-latest
             cmake_args: "-DRVC_WITH_FAISS=OFF"
@@ -29,11 +29,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Vulkan and MoltenVK (macOS)
+        if: runner.os == 'macOS'
+        run: brew install molten-vk vulkan-loader vulkan-headers shaderc
+
       - name: Configure
+        env:
+          VULKAN_SDK: ${{ runner.os == 'macOS' && '/opt/homebrew' || '' }}
+          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       - name: Run unit and backend parity tests
+        env:
+          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
+          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json' || '' }}
         run: ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
