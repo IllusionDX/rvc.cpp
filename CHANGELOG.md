@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-11
+
+### Added
+- **Full GPU opcode coverage on Vulkan and CUDA**: `SiLU`, `GLU`, `ReduceMax`, `ReduceMean`, `MaxPool2D`, `AvgPool2D`, `Concat`, `Pad` (constant and reflect), `Flip`, `UpsampleNearest1D`, `Softmax`, `LayerNorm`, and `GroupNorm` (3D and 4D) now run natively on both GPU backends with dedicated GLSL compute shaders and CUDA kernels. Previously these ops fell back to the CPU reference implementation with a device-host-device roundtrip each, so the SwiftF0, FCPE, and CREPE frontends (which use `Concat`/`Pad`) and the HuBERT GroupNorm ran on CPU even in GPU conversions. `Cast`, `Embedding`, and `GRU` remain on the CPU fallback by design (integer typed ops, sequential recurrence).
+
+### Changed
+- **GroupNorm and LayerNorm are linear-time on GPU**: the first GPU version recomputed the group (or row) statistics inside every output thread, costing O(numel x group_numel) reads. Both ops now use a cooperative two-pass reduction, one workgroup/block per group or row with a shared-memory tree reduction, then normalize in place. HuBERT (`GroupNorm` over [1, 512, T]) and FCPE were the main beneficiaries.
+- **CUDA kernels take shape/stride metadata by value** as `RvcI4` kernel parameters instead of scratch uploads, which could alias earlier staged inputs of the same op when the scratch ring wraps.
+
+### Fixed
+- **CUDA `GLU` and `ReduceMax`/`ReduceMean` decoded the output index with input dims** instead of output dims, producing wrong coordinates along the split/reduced axis. Caught by `test_backend_parity`; the kernels now decode with output dims, matching the Vulkan shaders.
+
+### Verification
+- `test_backend_parity` passes on AVX2, Vulkan, and CUDA, including a HuBERT-shaped `GroupNorm` ([1, 512, 16000], 512 groups) at 0.00 max error against `cpu_ref`, plus `Softmax` on axes 0/1/2, reflect padding at or beyond the dim size, 3-input `Concat` on the last axis, and affine-free norms.
+- Real conversions: SwiftF0 on CUDA is byte-identical to AVX2, on Vulkan within 88.7 dB SNR; RMVPE + HuBERT on Vulkan in 6.0 s at 94.2 dB SNR against the pre-fix run. Full suite 15/15.
+
 ## [0.3.3] - 2026-12-11
 
 ### Added
