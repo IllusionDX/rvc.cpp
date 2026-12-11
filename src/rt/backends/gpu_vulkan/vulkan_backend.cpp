@@ -147,6 +147,24 @@ bool MatchBinaryBroadcast(const Tensor& a, const Tensor& b, int32_t* b_div, int3
   return false;
 }
 
+// Portability drivers (MoltenVK): the loader hides them unless the instance declares the
+// enumeration extension and its flag. No-op on regular drivers that lack the extension.
+void EnablePortabilityEnumeration(VkInstanceCreateInfo* ici) {
+  uint32_t ext_count = 0;
+  if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) != VK_SUCCESS) return;
+  std::vector<VkExtensionProperties> exts(ext_count);
+  if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, exts.data()) != VK_SUCCESS) return;
+  for (const VkExtensionProperties& e : exts) {
+    if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+      static const char* const kExt = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+      ici->enabledExtensionCount = 1;
+      ici->ppEnabledExtensionNames = &kExt;
+      ici->flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+      return;
+    }
+  }
+}
+
 }  // namespace
 
 struct VulkanBackend::Impl {
@@ -654,6 +672,7 @@ struct VulkanBackend::Impl {
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+    EnablePortabilityEnumeration(&ici);
     if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return false;
 
     uint32_t dev_count = 0;
@@ -1452,6 +1471,7 @@ const VulkanAvailability& ProbeVulkan() {
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+    EnablePortabilityEnumeration(&ici);
     VkInstance inst = VK_NULL_HANDLE;
     const VkResult created = vkCreateInstance(&ici, nullptr, &inst);
     if (created != VK_SUCCESS) {

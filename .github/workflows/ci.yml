@@ -17,7 +17,7 @@ jobs:
             cmake_args: "-DRVC_WITH_FAISS=OFF"
           - name: macOS ARM64 (NEON)
             os: macos-latest
-            cmake_args: "-DRVC_WITH_FAISS=OFF -DVulkan_INCLUDE_DIR=/opt/homebrew/include -DVulkan_LIBRARY=/opt/homebrew/lib/libvulkan.dylib"
+            cmake_args: "-DRVC_WITH_FAISS=OFF"
           - name: Windows x64 (MSVC AVX2)
             os: windows-latest
             cmake_args: "-DRVC_WITH_FAISS=OFF"
@@ -29,38 +29,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Vulkan and MoltenVK (macOS)
+      - name: Install Vulkan SDK (macOS, KosmicKrisp on macOS 26)
         if: runner.os == 'macOS'
-        run: brew install molten-vk vulkan-loader vulkan-headers vulkan-tools shaderc
+        shell: bash
+        run: |
+          SDK_VERSION=1.4.363.1
+          curl -L -o vulkansdk.zip "https://sdk.lunarg.com/sdk/download/${SDK_VERSION}/mac/vulkansdk-macos-${SDK_VERSION}.zip"
+          unzip -q vulkansdk.zip
+          vulkansdk-macOS-${SDK_VERSION}.app/Contents/MacOS/vulkansdk-macOS-${SDK_VERSION} \
+            --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.ios
+          echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
+          # KosmicKrisp is the portability driver on Apple Silicon; fall back to any ICD the SDK ships.
+          ICD=$(find "$HOME/VulkanSDK/macOS" -name 'KosmicKrisp_icd.json' -o -name 'MoltenVK_icd.json' | head -1)
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
 
       - name: Configure
-        env:
-          VULKAN_SDK: ${{ runner.os == 'macOS' && '/opt/homebrew' || '' }}
-          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Diagnose Vulkan loader (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          VK_ICD_FILENAMES: /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
-          VK_DRIVER_FILES: /opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json
-        run: |
-          echo "MoltenVK ICD: $VK_DRIVER_FILES"
-          ls -l "$VK_DRIVER_FILES" /opt/homebrew/lib/libMoltenVK.dylib || true
-          VK_LOADER_DEBUG=all vulkaninfo --summary || true
-          echo "--- test binary linked libraries ---"
-          otool -L build/tests/test_backend_parity || true
-          echo "--- loader debug while running the parity binary directly ---"
-          VK_LOADER_DEBUG=all ./build/tests/test_backend_parity 2>&1 | grep -E 'DRIVER|SKIP vulkan|Testing backend parity: vulkan' | head -30 || true
-
       - name: Run unit and backend parity tests
-        env:
-          VK_ICD_FILENAMES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-          VK_DRIVER_FILES: ${{ runner.os == 'macOS' && '/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json' || '' }}
-          VK_LOADER_DEBUG: ${{ runner.os == 'macOS' && 'error,warn' || '' }}
         run: ctest --test-dir build -C Release --output-on-failure -V -E "pth_loader|hubert|rmvpe|synthesizer|offline_pipeline"
