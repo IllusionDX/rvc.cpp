@@ -22,14 +22,18 @@ void Fft(std::vector<Complex>* data, bool inverse) {
     const f32 ang = sign * 2.0f * cfg::kPi / static_cast<f32>(len);
     const Complex wlen{std::cos(ang), std::sin(ang)};
     for (int i = 0; i < n; i += len) {
-      Complex w{1.0f, 0.0f};
       for (int k = 0; k < len / 2; ++k) {
+        // Direct twiddle instead of repeated multiplication: the recurrence accumulates
+        // float32 error that leaks a ~1e-5 magnitude floor into empty bins (visible after
+        // log-mel compression in SwiftF0's high bands; RMVPE/FCPE are unaffected in
+        // practice but benefit too).
+        const f32 wa = ang * static_cast<f32>(k);
+        const Complex w{std::cos(wa), std::sin(wa)};
         const Complex u = (*data)[i + k];
         const Complex t = (*data)[i + k + len / 2];
         const Complex v{t.re * w.re - t.im * w.im, t.re * w.im + t.im * w.re};
         (*data)[i + k] = {u.re + v.re, u.im + v.im};
         (*data)[i + k + len / 2] = {u.re - v.re, u.im - v.im};
-        w = {w.re * wlen.re - w.im * wlen.im, w.re * wlen.im + w.im * wlen.re};
       }
     }
   }

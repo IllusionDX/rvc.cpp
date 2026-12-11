@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "io/pth_loader.h"
+#include "models/pitch.h"
 #include "rt/backend.h"
 #include "rt/graph.h"
 #include "rt/tensor.h"
@@ -56,6 +57,27 @@ class RmvpeModel {
   std::vector<float> mel_basis_;  // [n_mels, n_fft/2 + 1]
   std::vector<float> hann_win_;   // [n_fft]
   bool loaded_ = false;
+};
+
+// IPitchEstimator adapter over RmvpeModel (RMVPE keeps its own mel/decode; no behaviour change).
+class PitchEstimatorRmvpe final : public IPitchEstimator {
+ public:
+  bool Load(const std::string& checkpoint_path, bool cast_to_f32 = true,
+            std::string* err = nullptr) override {
+    return model_.Load(checkpoint_path, RmvpeConfig{}, cast_to_f32, err);
+  }
+  PitchMethod method() const override { return PitchMethod::Rmvpe; }
+  const char* name() const override { return "rmvpe"; }
+  bool loaded() const override { return model_.loaded(); }
+  bool EstimateF0(const float* pcm_16k, size_t num_samples, rt::Backend& backend,
+                  std::vector<float>* out_f0, float threshold = 0.03f,
+                  std::string* err = nullptr) override {
+    return model_.EstimateF0(pcm_16k, num_samples, backend, out_f0, threshold, err);
+  }
+  float default_threshold() const override { return 0.03f; }
+
+ private:
+  RmvpeModel model_;
 };
 
 }  // namespace rvc::models

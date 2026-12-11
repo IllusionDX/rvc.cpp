@@ -63,7 +63,7 @@ int RunOffline(const OfflineOptions& opts) {
   }
 
   std::string hubert_path = opts.models.content_encoder;
-  std::string rmvpe_path = opts.models.pitch_estimator;
+  std::string pitch_path = opts.models.pitch_estimator;
   std::string hub_err;
 
   if (hubert_path.empty()) {
@@ -74,13 +74,18 @@ int RunOffline(const OfflineOptions& opts) {
     }
     RVC_INFO("using HuBERT: %s", hubert_path.c_str());
   }
-  if (opts.use_f0 && rmvpe_path.empty()) {
+  if (opts.use_f0 && pitch_path.empty()) {
+    // Only RMVPE is auto-downloadable; other estimators require an explicit --pitch-model.
+    if (opts.f0_method != RVC_F0_RMVPE) {
+      RVC_ERROR("pitch estimator for --f0-method requires an explicit --pitch-model path");
+      return 1;
+    }
     if (!io::EnsureBaseModel(io::BaseModelKind::Rmvpe, opts.cache_dir, opts.auto_download,
-                             &rmvpe_path, &hub_err)) {
+                             &pitch_path, &hub_err)) {
       RVC_ERROR("failed to resolve RMVPE base model: %s", hub_err.c_str());
       return 1;
     }
-    RVC_INFO("using RMVPE: %s", rmvpe_path.c_str());
+    RVC_INFO("using RMVPE: %s", pitch_path.c_str());
   }
 
   rvc_model_config_t cfg;
@@ -90,9 +95,11 @@ int RunOffline(const OfflineOptions& opts) {
   cfg.use_f0 = opts.use_f0 ? 1 : 0;
   cfg.speaker_id = opts.speaker_id;
   cfg.backend = static_cast<rvc_backend_kind_t>(opts.backend);
+  cfg.f0_method = static_cast<rvc_f0_method_t>(opts.f0_method);
   cfg.num_threads = opts.num_threads;
   cfg.hubert_path = hubert_path.c_str();
-  cfg.rmvpe_path = rmvpe_path.c_str();
+  cfg.rmvpe_path = pitch_path.empty() ? nullptr : pitch_path.c_str();
+  cfg.pitch_path = pitch_path.empty() ? nullptr : pitch_path.c_str();
   cfg.generator_path = opts.models.generator.c_str();
   cfg.index_path = opts.models.feature_index.empty() ? nullptr : opts.models.feature_index.c_str();
 

@@ -32,7 +32,9 @@ void Usage() {
                "options:\n"
                "  --model <path>       RVC generator checkpoint (.pth)\n"
                "  --hubert <path>      HuBERT/ContentVec checkpoint (auto-downloaded if omitted)\n"
-               "  --rmvpe <path>       RMVPE pitch checkpoint (auto-downloaded if omitted)\n"
+               "  --rmvpe <path>       RMVPE pitch checkpoint (auto-downloaded if omitted; alias of --pitch-model)\n"
+               "  --f0-method <name>   rmvpe|swiftf0|fcpe|crepe-tiny|crepe-full (default rmvpe)\n"
+               "  --pitch-model <path> pitch estimator checkpoint for --f0-method\n"
                "  --cache-dir <dir>    directory for auto-downloaded base models\n"
                "  --no-download        disable automatic HuggingFace base model download\n"
                "  --index <path>       optional FAISS retrieval index (.index)\n"
@@ -82,6 +84,19 @@ int main(int argc, char** argv) {
       opts.models.content_encoder = value("--hubert");
     } else if (arg == "--rmvpe") {
       opts.models.pitch_estimator = value("--rmvpe");
+    } else if (arg == "--f0-method") {
+      const std::string m = value("--f0-method");
+      if (m == "rmvpe") opts.f0_method = RVC_F0_RMVPE;
+      else if (m == "swiftf0" || m == "swift") opts.f0_method = RVC_F0_SWIFTF0;
+      else if (m == "fcpe") opts.f0_method = RVC_F0_FCPE;
+      else if (m == "crepe-tiny") opts.f0_method = RVC_F0_CREPE_TINY;
+      else if (m == "crepe-full") opts.f0_method = RVC_F0_CREPE_FULL;
+      else {
+        RVC_ERROR("unknown f0 method: %s", m.c_str());
+        return 2;
+      }
+    } else if (arg == "--pitch-model") {
+      opts.models.pitch_estimator = value("--pitch-model");
     } else if (arg == "--cache-dir") {
       opts.cache_dir = value("--cache-dir");
     } else if (arg == "--no-download") {

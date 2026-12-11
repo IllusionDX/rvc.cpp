@@ -17,6 +17,7 @@ struct OfflineOptions {
   int speaker_id = 0;
   int backend = 0;              // rvc_backend_kind_t (0 = auto)
   int num_threads = 0;          // 0 = auto
+  int f0_method = 0;            // rvc_f0_method_t (0 = rmvpe)
   float pitch_shift = 0.0f;     // semitones
   float index_rate = 0.0f;      // 0..1
   float filter_radius = 3.0f;   // median filter radius for F0 (0 = off)

@@ -55,6 +55,15 @@ typedef enum rvc_backend_kind {
   RVC_BACKEND_CUDA = 7
 } rvc_backend_kind_t;
 
+/* Pitch estimator family. All emit F0 at 100 Hz (hop 160 @ 16 kHz), 0 = unvoiced. */
+typedef enum rvc_f0_method {
+  RVC_F0_RMVPE = 0,
+  RVC_F0_SWIFTF0 = 1,   /* native port of the official 95.8k-param ONNX graph */
+  RVC_F0_FCPE = 2,      /* conv-only CFNaiveMelPE (fcpe_c_v001) */
+  RVC_F0_CREPE_TINY = 3,
+  RVC_F0_CREPE_FULL = 4
+} rvc_f0_method_t;
+
 typedef struct rvc_model_config {
   rvc_version_t version;           /* RVC_VERSION_V1 or RVC_VERSION_V2 */
   int32_t sample_rate;             /* 32000, 40000, or 48000 */
@@ -62,8 +71,10 @@ typedef struct rvc_model_config {
   int32_t speaker_id;              /* default speaker id (usually 0) */
   rvc_backend_kind_t backend;      /* RVC_BACKEND_CPU_REF, AUTO, etc. */
   int32_t num_threads;             /* 0 = auto */
+  rvc_f0_method_t f0_method;       /* pitch estimator family (RVC_F0_RMVPE default) */
   const char* hubert_path;         /* path to HuBERT/ContentVec .pth/.bin */
-  const char* rmvpe_path;          /* path to RMVPE .pt (required when use_f0=1) */
+  const char* rmvpe_path;          /* REQUIRED-VIA pitch_path alias: kept for ABI compat */
+  const char* pitch_path;          /* pitch estimator checkpoint for f0_method (.pt/.pth) */
   const char* generator_path;      /* path to RVC generator .pth */
   const char* index_path;          /* optional FAISS .index path */
 } rvc_model_config_t;

@@ -220,6 +220,16 @@ Tensor* Graph::LeakyReLU(Tensor* x, float negative_slope) {
 }
 
 Tensor* Graph::GELU(Tensor* x) { return NewNode(OpType::GELU, x->dtype, ShapeVec(x), {x}); }
+Tensor* Graph::SiLU(Tensor* x) { return NewNode(OpType::SiLU, x->dtype, ShapeVec(x), {x}); }
+
+Tensor* Graph::GLU(Tensor* x, int axis) {
+  OpParams p;
+  const int ax = NormalizeAxis(axis, x->ndim);
+  p.i[0] = ax;
+  auto shape = ShapeVec(x);
+  shape[static_cast<size_t>(ax)] /= 2;
+  return NewNode(OpType::GLU, x->dtype, shape, {x}, p);
+}
 Tensor* Graph::Sigmoid(Tensor* x) { return NewNode(OpType::Sigmoid, x->dtype, ShapeVec(x), {x}); }
 Tensor* Graph::Tanh(Tensor* x) { return NewNode(OpType::Tanh, x->dtype, ShapeVec(x), {x}); }
 
@@ -375,6 +385,49 @@ Tensor* Graph::AvgPool2D(Tensor* x, int kernel_h, int kernel_w, int stride_h, in
   p.i[4] = pad_h;
   p.i[5] = pad_w;
   return NewNode(OpType::AvgPool2D, x->dtype, {N, C, Hout, Wout}, {x}, p);
+}
+
+Tensor* Graph::MaxPool2D(Tensor* x, int kernel_h, int kernel_w, int stride_h, int stride_w,
+                         int pad_h, int pad_w) {
+  const int64_t N = x->shape[0];
+  const int64_t C = x->shape[1];
+  const int64_t H = x->shape[2];
+  const int64_t W = x->shape[3];
+  const int64_t Hout = (H + 2 * pad_h - kernel_h) / stride_h + 1;
+  const int64_t Wout = (W + 2 * pad_w - kernel_w) / stride_w + 1;
+
+  OpParams p;
+  p.i[0] = kernel_h;
+  p.i[1] = kernel_w;
+  p.i[2] = stride_h;
+  p.i[3] = stride_w;
+  p.i[4] = pad_h;
+  p.i[5] = pad_w;
+  return NewNode(OpType::MaxPool2D, x->dtype, {N, C, Hout, Wout}, {x}, p);
+}
+
+Tensor* Graph::ReduceMax(Tensor* x, int axis) {
+  OpParams p;
+  const int ax = NormalizeAxis(axis, x->ndim);
+  p.i[0] = ax;
+  p.i[1] = 0;  // keepdims
+  auto shape = ShapeVec(x);
+  shape.erase(shape.begin() + ax);
+  return NewNode(OpType::ReduceMax, x->dtype, shape, {x}, p);
+}
+
+Tensor* Graph::ReduceMean(Tensor* x, int axis, bool keepdims) {
+  OpParams p;
+  const int ax = NormalizeAxis(axis, x->ndim);
+  p.i[0] = ax;
+  p.i[1] = keepdims ? 1 : 0;
+  auto shape = ShapeVec(x);
+  if (keepdims) {
+    shape[static_cast<size_t>(ax)] = 1;
+  } else {
+    shape.erase(shape.begin() + ax);
+  }
+  return NewNode(OpType::ReduceMean, x->dtype, shape, {x}, p);
 }
 
 Tensor* Graph::GRU(Tensor* x, Tensor* w_ih, Tensor* w_hh, Tensor* b_ih, Tensor* b_hh,
