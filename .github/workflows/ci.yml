@@ -53,6 +53,10 @@ jobs:
           echo "MoltenVK ICD: $VK_DRIVER_FILES"
           ls -l "$VK_DRIVER_FILES" /opt/homebrew/lib/libMoltenVK.dylib || true
           VK_LOADER_DEBUG=all vulkaninfo --summary || true
+          echo "--- test binary linked libraries ---"
+          otool -L build/tests/test_backend_parity || true
+          echo "--- loader debug while running the parity binary directly ---"
+          VK_LOADER_DEBUG=all ./build/tests/test_backend_parity 2>&1 | grep -E 'DRIVER|SKIP vulkan|Testing backend parity: vulkan' | head -30 || true
 
       - name: Run unit and backend parity tests
         env:
