@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;       // elements of THIS input slab
+  int axis;        // concat axis
+  int axis_offset; // offset of this slab along `axis` in the output
+  int dims[4];      // input shape padded to 4 (missing dims = 1)
+  int strides[4];   // input strides, contiguous row-major (elements)
+  int out_dims[4];  // output shape padded to 4
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  // Decode input-flat index into coordinates, then add the axis offset and
+  // flatten with output strides.
+  int rem = i;
+  int out_idx = 0;
+  for (int d = 3; d >= 0; --d) {
+    int c = (pc.dims[d] > 0) ? (rem % pc.dims[d]) : 0;
+    rem = (pc.dims[d] > 0) ? (rem / pc.dims[d]) : 0;
+    if (d == pc.axis) c += pc.axis_offset;
+    int ostride = 1;
+    for (int e = d + 1; e < 4; ++e) ostride *= pc.out_dims[e];
+    out_idx += c * ostride;
+  }
+  Y[out_idx] = X[i];
+}

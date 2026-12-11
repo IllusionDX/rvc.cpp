@@ -144,6 +144,106 @@ void RunBackendSuite(BackendKind kind) {
       return g.GRU(&x, &wih, &whh, &bih, &bhh, &wih_r, &whh_r, &bih_r, &bhh_r);
     });
   }
+
+  // Ported in the GPU-coverage pass: every op below previously fell back to CPU in Vulkan/CUDA.
+  {
+    Tensor x = MakeRand({2, 33}, 34);
+    RunOpParity("SiLU", 1e-5f, kind, [&](Graph& g) { return g.SiLU(&x); });
+  }
+  {
+    Tensor x = MakeRand({2, 64}, 35);
+    RunOpParity("GLU", 1e-5f, kind, [&](Graph& g) { return g.GLU(&x, 1); });
+  }
+  {
+    Tensor x = MakeRand({2, 8, 40}, 36);
+    RunOpParity("ReduceMax", 1e-6f, kind, [&](Graph& g) { return g.ReduceMax(&x, 2); });
+    RunOpParity("ReduceMean", 1e-5f, kind, [&](Graph& g) { return g.ReduceMean(&x, 2, true); });
+  }
+  {
+    Tensor x = MakeRand({1, 4, 12, 12}, 37);
+    RunOpParity("MaxPool2D", 1e-6f, kind,
+                [&](Graph& g) { return g.MaxPool2D(&x, 2, 2, 2, 2, 0, 0); });
+    RunOpParity("AvgPool2D", 1e-5f, kind,
+                [&](Graph& g) { return g.AvgPool2D(&x, 2, 2, 2, 2, 0, 0); });
+  }
+  {
+    Tensor a = MakeRand({2, 3, 17}, 38);
+    Tensor b = MakeRand({2, 5, 17}, 39);
+    Tensor c = MakeRand({1, 3, 17}, 52);
+    RunOpParity("Concat_axis1", 1e-6f, kind,
+                [&](Graph& g) { return g.Concat({&a, &b}, 1); });
+    RunOpParity("Concat_axis0", 1e-6f, kind,
+                [&](Graph& g) { return g.Concat({&a, &c}, 0); });
+  }
+  {
+    Tensor x = MakeRand({2, 3, 16}, 40);
+    RunOpParity("Pad_constant_last2", 1e-6f, kind,
+                [&](Graph& g) { return g.Pad(&x, {1, 2, 3, 1}, PadMode::Constant, 0.5f); });
+    RunOpParity("Pad_reflect_last2", 1e-6f, kind,
+                [&](Graph& g) { return g.Pad(&x, {2, 2, 1, 3}, PadMode::Reflect, 0.0f); });
+  }
+  {
+    Tensor x = MakeRand({2, 3, 16}, 41);
+    RunOpParity("Flip_axis2", 1e-6f, kind, [&](Graph& g) { return g.Flip(&x, 2); });
+    RunOpParity("UpsampleNearest1D_x3", 1e-6f, kind,
+                [&](Graph& g) { return g.UpsampleNearest1D(&x, 3); });
+  }
+  {
+    Tensor x = MakeRand({2, 16, 48}, 42);
+    RunOpParity("Softmax_axis2", 1e-5f, kind, [&](Graph& g) { return g.Softmax(&x, 2); });
+    RunOpParity("Softmax_axis1", 1e-5f, kind, [&](Graph& g) { return g.Softmax(&x, 1); });
+  }
+  {
+    Tensor x = MakeRand({3, 24}, 43);
+    Tensor w = MakeRand({24}, 44);
+    Tensor b = MakeRand({24}, 45);
+    RunOpParity("LayerNorm", 1e-5f, kind,
+                [&](Graph& g) { return g.LayerNorm(&x, &w, &b, 1e-5f); });
+  }
+  {
+    Tensor x = MakeRand({2, 8, 11, 9}, 46);
+    Tensor w = MakeRand({8}, 47);
+    Tensor b = MakeRand({8}, 48);
+    RunOpParity("GroupNorm4D", 1e-5f, kind,
+                [&](Graph& g) { return g.GroupNorm(&x, 4, &w, &b, 1e-5f); });
+  }
+  {
+    Tensor x = MakeRand({2, 8, 37}, 49);
+    Tensor w = MakeRand({8}, 50);
+    Tensor b = MakeRand({8}, 51);
+    RunOpParity("GroupNorm_3D", 1e-5f, kind,
+                [&](Graph& g) { return g.GroupNorm(&x, 4, &w, &b, 1e-5f); });
+  }
+  {
+    // HuBERT-like shape (groups == C, long T): guards the per-group reduction path.
+    Tensor x = MakeRand({1, 512, 16000}, 53);
+    Tensor w = MakeRand({512}, 54);
+    Tensor b = MakeRand({512}, 55);
+    RunOpParity("GroupNorm_hubert", 1e-4f, kind,
+                [&](Graph& g) { return g.GroupNorm(&x, 512, &w, &b, 1e-5f); });
+    // FCPE-like: few groups, many channels per group.
+    Tensor y = MakeRand({1, 64, 4000}, 56);
+    RunOpParity("GroupNorm_noaffine", 1e-4f, kind,
+                [&](Graph& g) { return g.GroupNorm(&y, 4, nullptr, nullptr, 1e-5f); });
+  }
+  {
+    Tensor x = MakeRand({3, 24}, 57);
+    RunOpParity("LayerNorm_noaffine", 1e-5f, kind,
+                [&](Graph& g) { return g.LayerNorm(&x, nullptr, nullptr, 1e-5f); });
+  }
+  {
+    Tensor x = MakeRand({2, 3, 16}, 58);
+    RunOpParity("Pad_reflect_max", 1e-6f, kind,
+                [&](Graph& g) { return g.Pad(&x, {15, 15}, PadMode::Reflect, 0.0f); });
+    RunOpParity("Softmax_axis0", 1e-5f, kind, [&](Graph& g) { return g.Softmax(&x, 0); });
+  }
+  {
+    Tensor a = MakeRand({2, 3, 5}, 59);
+    Tensor b = MakeRand({2, 3, 1}, 60);
+    Tensor c = MakeRand({2, 3, 7}, 61);
+    RunOpParity("Concat3_last", 1e-6f, kind,
+                [&](Graph& g) { return g.Concat({&a, &b, &c}, -1); });
+  }
 }
 
 }  // namespace

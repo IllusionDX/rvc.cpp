@@ -1,0 +1,46 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;       // output elements
+  int mode;        // 0 = Constant, 1 = Reflect
+  float pad_val;
+  int in_dims[4];   // input shape padded to 4 (missing dims = 1)
+  int out_dims[4];  // output shape padded to 4
+  int pad_left[4];  // left pad per axis (PyTorch-order pairs already resolved)
+  int in_strides[4];// input strides, contiguous row-major (elements)
+} pc;
+
+int reflect_idx(int idx, int n) {
+  if (n <= 1) return 0;
+  while (idx < 0 || idx >= n) {
+    if (idx < 0) idx = -idx;
+    if (idx >= n) idx = 2 * n - 2 - idx;
+  }
+  return idx;
+}
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  int rem = i;
+  int in_idx = 0;
+  bool oob = false;
+  for (int d = 3; d >= 0; --d) {
+    int c = (pc.out_dims[d] > 0) ? (rem % pc.out_dims[d]) : 0;
+    rem = (pc.out_dims[d] > 0) ? (rem / pc.out_dims[d]) : 0;
+    int ic = c - pc.pad_left[d];
+    if (ic < 0 || ic >= pc.in_dims[d]) {
+      if (pc.mode == 1) {
+        ic = reflect_idx(ic, pc.in_dims[d]);
+      } else {
+        oob = true;
+      }
+    }
+    in_idx += ic * pc.in_strides[d];
+  }
+  Y[i] = oob ? pc.pad_val : X[in_idx];
+}

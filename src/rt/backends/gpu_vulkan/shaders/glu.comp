@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;
+  int axis;
+  int dims[4];    // input shape padded to 4 (missing dims = 1)
+  int strides[4]; // input strides in elements, contiguous row-major
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  // Decode the flat output index into input coordinates (output drops nothing:
+  // the axis dim is halved, all other dims match the input).
+  int rem = i;
+  int coord[4];
+  // Output shape: dims with axis halved. Strides of the output follow from that.
+  int oshape[4];
+  int ostride[4];
+  int acc = 1;
+  for (int d = 3; d >= 0; --d) {
+    oshape[d] = pc.dims[d];
+    if (d == pc.axis) oshape[d] = pc.dims[d] / 2;
+    ostride[d] = acc;
+    acc *= oshape[d];
+  }
+  int in_idx = 0;
+  int half_len = pc.dims[pc.axis] / 2;
+  for (int d = 0; d < 4; ++d) {
+    coord[d] = (i / ostride[d]) % oshape[d];
+    in_idx += coord[d] * pc.strides[d];
+  }
+  int gate_idx = in_idx + half_len * pc.strides[pc.axis];
+  float gate = 1.0 / (1.0 + exp(-X[gate_idx]));
+  Y[i] = X[in_idx] * gate;
+}

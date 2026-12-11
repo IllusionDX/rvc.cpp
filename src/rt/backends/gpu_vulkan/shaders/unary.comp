@@ -6,7 +6,7 @@ layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
 
 layout(push_constant) uniform Push {
   int count;
-  int op_id;   // 0=ReLU, 1=LeakyReLU, 2=GELU, 3=Sigmoid, 4=Tanh, 5=Scale, 6=Exp, 7=Log, 8=Clamp
+  int op_id;   // 0=ReLU, 1=LeakyReLU, 2=GELU, 3=Sigmoid, 4=Tanh, 5=Scale, 6=Exp, 7=Log, 8=Clamp, 9=SiLU
   float p0;
   float p1;
 } pc;
@@ -45,6 +45,8 @@ void main() {
     y = log(x);
   } else if (pc.op_id == 8) {
     y = clamp(x, pc.p0, pc.p1);
+  } else if (pc.op_id == 9) {
+    y = x / (1.0 + exp(-x));
   }
   Y[i] = y;
 }

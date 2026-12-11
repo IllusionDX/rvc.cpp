@@ -13,15 +13,26 @@
 #include "rt/backends/cpu_neon/cpu_neon_backend.h"
 #include "rt/backends/cpu_ref/cpu_ref_backend.h"
 
+#include "avgpool2d_spv.h"
 #include "batchnorm2d_spv.h"
 #include "binary_spv.h"
+#include "concat_spv.h"
 #include "conv1d_spv.h"
 #include "conv2d_spv.h"
 #include "conv_transpose1d_spv.h"
 #include "conv_transpose2d_spv.h"
+#include "flip_spv.h"
+#include "glu_spv.h"
+#include "groupnorm_spv.h"
+#include "layernorm_spv.h"
 #include "linear_spv.h"
 #include "matmul_spv.h"
+#include "maxpool2d_spv.h"
+#include "pad_spv.h"
+#include "reduce_spv.h"
+#include "softmax_spv.h"
 #include "unary_spv.h"
+#include "upsample1d_spv.h"
 
 namespace rvc::rt {
 
@@ -95,6 +106,7 @@ int UnaryOpId(OpType op) {
     case OpType::Exp: return 6;
     case OpType::Log: return 7;
     case OpType::Clamp: return 8;
+    case OpType::SiLU: return 9;
     default: return -1;
   }
 }
@@ -160,6 +172,17 @@ struct VulkanBackend::Impl {
   ComputePipeline pipe_unary;
   ComputePipeline pipe_binary;
   ComputePipeline pipe_bn2d;
+  ComputePipeline pipe_glu;
+  ComputePipeline pipe_reduce;
+  ComputePipeline pipe_maxpool2d;
+  ComputePipeline pipe_concat;
+  ComputePipeline pipe_pad;
+  ComputePipeline pipe_flip;
+  ComputePipeline pipe_upsample1d;
+  ComputePipeline pipe_softmax;
+  ComputePipeline pipe_layernorm;
+  ComputePipeline pipe_groupnorm;
+  ComputePipeline pipe_avgpool2d;
 
   // Persistent GPU/Host buffers
   GpuBuffer dev_arena;     // Mirrors ActivationArena 1:1 in DEVICE_LOCAL VRAM
@@ -177,6 +200,10 @@ struct VulkanBackend::Impl {
   uint32_t batch_ops = 0;
   VkDeviceSize upload_cursor = 0;
   VkDeviceSize scratch_cursor = 0;
+  // Per-op staging state (see TryRecordGpuOp / RequestStagingGrowth).
+  bool op_scratch_staged = false;
+  VkDeviceSize grow_upload = 0;
+  VkDeviceSize grow_scratch = 0;
   VkDeviceSize readback_cursor = 0;
   struct PendingReadback {
     Tensor* tensor;
@@ -413,6 +440,9 @@ struct VulkanBackend::Impl {
     // 2. Needs upload from host -> VRAM
     const VkDeviceSize aligned_sz = AlignUp(nbytes, min_ssbo_align);
     if (upload_cursor + aligned_sz > upload_stage.size) {
+      // Flushing would reset scratch_cursor and let this upload overwrite inputs the
+      // current op already staged in dev_scratch: ask the caller to grow + retry.
+      if (op_scratch_staged) return RequestStagingGrowth(aligned_sz);
       if (!FlushBatch()) return false;
       if (!EnsureHostBuffer(upload_stage, aligned_sz, false)) return false;
     }
@@ -440,6 +470,8 @@ struct VulkanBackend::Impl {
 
     // Non-arena leaf or unaligned view -> upload into dev_scratch ring
     if (scratch_cursor + aligned_sz > dev_scratch.size) {
+      // Reallocating dev_scratch would invalidate slices this op already recorded.
+      if (op_scratch_staged) return RequestStagingGrowth(aligned_sz);
       if (!FlushBatch()) return false;
       if (!EnsureDeviceBuffer(dev_scratch, aligned_sz)) return false;
       if (!BeginBatch()) return false;
@@ -460,7 +492,35 @@ struct VulkanBackend::Impl {
     *out_slice = {dev_scratch.buffer, scratch_cursor, nbytes};
     upload_cursor += aligned_sz;
     scratch_cursor += aligned_sz;
+    op_scratch_staged = true;
     return true;
+  }
+
+  // Records how much staging the current op needs so TryRecordGpuOp can flush,
+  // grow both staging buffers and retry the op from a clean batch. Returns false.
+  bool RequestStagingGrowth(VkDeviceSize aligned_sz) {
+    grow_upload = std::max(grow_upload, upload_cursor + aligned_sz);
+    grow_scratch = std::max(grow_scratch, scratch_cursor + aligned_sz);
+    return false;
+  }
+
+  bool TryRecordGpuOp(Tensor& out, const Storage* arena_storage,
+                      std::unordered_set<const Tensor*>& gpu_valid) {
+    op_scratch_staged = false;
+    grow_upload = grow_scratch = 0;
+    if (TryRecordGpuOpImpl(out, arena_storage, gpu_valid)) return true;
+    if (grow_upload == 0 && grow_scratch == 0) return false;
+    // Partially recorded work (uploads/dispatches) is harmless: flush it, grow the
+    // staging buffers so the whole op fits, and record the op again.
+    const VkDeviceSize want_upload = grow_upload, want_scratch = grow_scratch;
+    if (!FlushBatch()) return false;
+    if (!EnsureHostBuffer(upload_stage, want_upload, false) ||
+        !EnsureDeviceBuffer(dev_scratch, want_scratch)) {
+      return false;
+    }
+    op_scratch_staged = false;
+    grow_upload = grow_scratch = 0;
+    return TryRecordGpuOpImpl(out, arena_storage, gpu_valid);
   }
 
   bool RecordDispatch(const ComputePipeline& pipe, const BufSlice* slices, const void* push_data,
@@ -695,7 +755,18 @@ struct VulkanBackend::Impl {
         !CreatePipeline(vk_spv::kUnarySpv, vk_spv::kUnarySpv_size, 2, 16, &pipe_unary) ||
         !CreatePipeline(vk_spv::kBinarySpv, vk_spv::kBinarySpv_size, 3, 4 * sizeof(int32_t),
                         &pipe_binary) ||
-        !CreatePipeline(vk_spv::kBatchNorm2dSpv, vk_spv::kBatchNorm2dSpv_size, 6, 24, &pipe_bn2d)) {
+        !CreatePipeline(vk_spv::kBatchNorm2dSpv, vk_spv::kBatchNorm2dSpv_size, 6, 24, &pipe_bn2d) ||
+        !CreatePipeline(vk_spv::kGluSpv, vk_spv::kGluSpv_size, 2, 40, &pipe_glu) ||
+        !CreatePipeline(vk_spv::kReduceSpv, vk_spv::kReduceSpv_size, 2, 48, &pipe_reduce) ||
+        !CreatePipeline(vk_spv::kMaxpool2dSpv, vk_spv::kMaxpool2dSpv_size, 2, 52, &pipe_maxpool2d) ||
+        !CreatePipeline(vk_spv::kConcatSpv, vk_spv::kConcatSpv_size, 2, 60, &pipe_concat) ||
+        !CreatePipeline(vk_spv::kPadSpv, vk_spv::kPadSpv_size, 2, 76, &pipe_pad) ||
+        !CreatePipeline(vk_spv::kFlipSpv, vk_spv::kFlipSpv_size, 2, 44, &pipe_flip) ||
+        !CreatePipeline(vk_spv::kUpsample1dSpv, vk_spv::kUpsample1dSpv_size, 2, 12, &pipe_upsample1d) ||
+        !CreatePipeline(vk_spv::kSoftmaxSpv, vk_spv::kSoftmaxSpv_size, 2, 44, &pipe_softmax) ||
+        !CreatePipeline(vk_spv::kLayerNormSpv, vk_spv::kLayerNormSpv_size, 4, 20, &pipe_layernorm) ||
+        !CreatePipeline(vk_spv::kGroupNormSpv, vk_spv::kGroupNormSpv_size, 4, 44, &pipe_groupnorm) ||
+        !CreatePipeline(vk_spv::kAvgpool2dSpv, vk_spv::kAvgpool2dSpv_size, 2, 52, &pipe_avgpool2d)) {
       return false;
     }
 
@@ -722,6 +793,17 @@ struct VulkanBackend::Impl {
       DestroyPipeline(pipe_unary);
       DestroyPipeline(pipe_binary);
       DestroyPipeline(pipe_bn2d);
+      DestroyPipeline(pipe_glu);
+      DestroyPipeline(pipe_reduce);
+      DestroyPipeline(pipe_maxpool2d);
+      DestroyPipeline(pipe_concat);
+      DestroyPipeline(pipe_pad);
+      DestroyPipeline(pipe_flip);
+      DestroyPipeline(pipe_upsample1d);
+      DestroyPipeline(pipe_softmax);
+      DestroyPipeline(pipe_layernorm);
+      DestroyPipeline(pipe_groupnorm);
+      DestroyPipeline(pipe_avgpool2d);
       if (desc_pool) vkDestroyDescriptorPool(device, desc_pool, nullptr);
       if (fence) vkDestroyFence(device, fence, nullptr);
       if (cmd_pool) vkDestroyCommandPool(device, cmd_pool, nullptr);
@@ -735,8 +817,8 @@ struct VulkanBackend::Impl {
   }
 
   // Attempts to record `out` onto the active GPU command buffer. Returns false if unsupported on GPU.
-  bool TryRecordGpuOp(Tensor& out, const Storage* arena_storage,
-                      std::unordered_set<const Tensor*>& gpu_valid) {
+  bool TryRecordGpuOpImpl(Tensor& out, const Storage* arena_storage,
+                          std::unordered_set<const Tensor*>& gpu_valid) {
     if (!IsContigF32(out) || out.storage.get() != arena_storage ||
         (out.byte_offset % min_ssbo_align) != 0) {
       return false;
@@ -889,6 +971,7 @@ struct VulkanBackend::Impl {
       case OpType::ReLU:
       case OpType::LeakyReLU:
       case OpType::GELU:
+      case OpType::SiLU:
       case OpType::Sigmoid:
       case OpType::Tanh:
       case OpType::Scale:
@@ -927,6 +1010,320 @@ struct VulkanBackend::Impl {
         BufSlice bufs[3] = {sa, sb, out_slice};
         return RecordDispatch(pipe_binary, bufs, pc, sizeof(pc),
                               DivUp(static_cast<uint32_t>(pc[0]), 256), 1, 1);
+      }
+
+      case OpType::GLU: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        const int64_t axis = out.params.i[0];
+        struct GluPc {
+          int32_t count;
+          int32_t axis;
+          int32_t dims[4];
+          int32_t strides[4];
+        } pc{};
+        pc.count = static_cast<int32_t>(out.numel());
+        pc.axis = static_cast<int32_t>(axis);
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          pc.dims[d] = static_cast<int32_t>(dim);
+          pc.strides[d] = static_cast<int32_t>(acc);
+          acc *= dim;
+        }
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_glu, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::ReduceMax:
+      case OpType::ReduceMean: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        const int64_t axis = out.params.i[0];
+        struct ReducePc {
+          int32_t count;
+          int32_t axis;
+          int32_t is_max;
+          int32_t red;
+          int32_t dims[4];
+          int32_t strides[4];
+        } pc{};
+        pc.count = static_cast<int32_t>(out.numel());
+        pc.axis = static_cast<int32_t>(axis);
+        pc.is_max = (out.op == OpType::ReduceMax) ? 1 : 0;
+        pc.red = static_cast<int32_t>(x.shape[axis]);
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          pc.dims[d] = static_cast<int32_t>(dim);
+          pc.strides[d] = static_cast<int32_t>(acc);
+          acc *= dim;
+        }
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_reduce, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::MaxPool2D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        struct MaxPoolPc {
+          int32_t count;
+          int32_t N, C, Hin, Win;
+          int32_t Hout, Wout;
+          int32_t kh, kw, sh, sw, ph, pw;
+        } pc{static_cast<int32_t>(out.numel()),
+             static_cast<int32_t>(x.shape[0]), static_cast<int32_t>(x.shape[1]),
+             static_cast<int32_t>(x.shape[2]), static_cast<int32_t>(x.shape[3]),
+             static_cast<int32_t>(out.shape[2]), static_cast<int32_t>(out.shape[3]),
+             static_cast<int32_t>(out.params.i[0]), static_cast<int32_t>(out.params.i[1]),
+             static_cast<int32_t>(out.params.i[2]), static_cast<int32_t>(out.params.i[3]),
+             static_cast<int32_t>(out.params.i[4]), static_cast<int32_t>(out.params.i[5])};
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_maxpool2d, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::Concat: {
+        // One dispatch per source tensor, each with its axis offset (mirrors ExecConcat).
+        const int64_t axis = out.params.i[0];
+        int64_t axis_offset = 0;
+        for (const Tensor* in_ptr : out.inputs) {
+          const Tensor& in = *in_ptr;
+          if (in.ndim != out.ndim) return false;
+          if (in.numel() == 0) continue;  // empty slab: nothing to copy, offset unchanged
+          BufSlice si;
+          if (!PrepareBatchInput(in, arena_storage, gpu_valid, &si)) return false;
+          struct ConcatPc {
+            int32_t count;
+            int32_t axis;
+            int32_t axis_offset;
+            int32_t dims[4];
+            int32_t strides[4];
+            int32_t out_dims[4];
+          } pc{};
+          pc.count = static_cast<int32_t>(in.numel());
+          pc.axis = static_cast<int32_t>(axis);
+          pc.axis_offset = static_cast<int32_t>(axis_offset);
+          int64_t acc = 1;
+          for (int d = 3; d >= 0; --d) {
+            const int64_t dim = (d < in.ndim) ? in.shape[d] : 1;
+            pc.dims[d] = static_cast<int32_t>(dim);
+            pc.strides[d] = static_cast<int32_t>(acc);
+            acc *= dim;
+          }
+          for (int d = 0; d < 4; ++d) {
+            pc.out_dims[d] = static_cast<int32_t>((d < out.ndim) ? out.shape[d] : 1);
+          }
+          BufSlice bufs[2] = {si, out_slice};
+          if (!RecordDispatch(pipe_concat, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1)) {
+            return false;
+          }
+          axis_offset += in.shape[axis];
+        }
+        return true;
+      }
+
+      case OpType::Pad: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        const int num_pairs = static_cast<int>(out.params.i[0]);
+        struct PadPc {
+          int32_t count;
+          int32_t mode;
+          float pad_val;
+          int32_t in_dims[4];
+          int32_t out_dims[4];
+          int32_t pad_left[4];
+          int32_t in_strides[4];
+        } pc{};
+        pc.count = static_cast<int32_t>(out.numel());
+        pc.mode = static_cast<int32_t>(out.params.i[1]);
+        pc.pad_val = out.params.f[0];
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          pc.in_dims[d] = static_cast<int32_t>(dim);
+          pc.in_strides[d] = static_cast<int32_t>(acc);
+          acc *= dim;
+        }
+        for (int d = 0; d < 4; ++d) {
+          pc.out_dims[d] = static_cast<int32_t>((d < out.ndim) ? out.shape[d] : 1);
+          pc.pad_left[d] = 0;
+        }
+        for (int k = 0; k < num_pairs && k < 4; ++k) {
+          const int axis = static_cast<int>(x.ndim) - 1 - k;
+          pc.pad_left[axis] = out.params.i[2 + 2 * k];
+        }
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_pad, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::Flip: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        const int64_t axis = out.params.i[0];
+        struct FlipPc {
+          int32_t count;
+          int32_t axis;
+          int32_t dim;
+          int32_t dims[4];
+          int32_t strides[4];
+        } pc{};
+        pc.count = static_cast<int32_t>(out.numel());
+        pc.axis = static_cast<int32_t>(axis);
+        pc.dim = static_cast<int32_t>(x.shape[axis]);
+        int64_t acc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          pc.dims[d] = static_cast<int32_t>(dim);
+          pc.strides[d] = static_cast<int32_t>(acc);
+          acc *= dim;
+        }
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_flip, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::UpsampleNearest1D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        struct UpsPc {
+          int32_t count;
+          int32_t scale;
+          int32_t last_dim;
+        } pc{static_cast<int32_t>(out.numel()), static_cast<int32_t>(out.params.i[0]),
+             static_cast<int32_t>(x.shape[x.ndim - 1])};
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_upsample1d, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
+      }
+
+      case OpType::Softmax: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1 || x.ndim > 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        const int64_t axis = out.params.i[0];
+        struct SoftmaxPc {
+          int32_t outer_count;
+          int32_t axis;
+          int32_t dim;
+          int32_t dims[4];
+          int32_t istrides[4];
+        } pc{};
+        pc.axis = static_cast<int32_t>(axis);
+        pc.dim = static_cast<int32_t>(x.shape[axis]);
+        pc.outer_count = static_cast<int32_t>(out.numel() / pc.dim);
+        int64_t iacc = 1;
+        for (int d = 3; d >= 0; --d) {
+          const int64_t dim = (d < x.ndim) ? x.shape[d] : 1;
+          pc.dims[d] = static_cast<int32_t>(dim);
+          pc.istrides[d] = static_cast<int32_t>(iacc);
+          iacc *= dim;
+        }
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_softmax, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.outer_count), 256), 1, 1);
+      }
+
+      case OpType::LayerNorm: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim < 1) return false;
+        const Tensor* w = out.inputs.size() > 1 ? out.inputs[1] : nullptr;
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        BufSlice sx, sw = dummy_slice, sb = dummy_slice;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            (w && !PrepareBatchInput(*w, arena_storage, gpu_valid, &sw)) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb))) {
+          return false;
+        }
+        struct LnPc {
+          int32_t outer_count;
+          int32_t D;
+          float eps;
+          int32_t has_w;
+          int32_t has_b;
+        } pc{static_cast<int32_t>(out.numel() / x.shape[x.ndim - 1]),
+             static_cast<int32_t>(x.shape[x.ndim - 1]), out.params.f[0], w ? 1 : 0, b ? 1 : 0};
+        BufSlice bufs[4] = {sx, sw, sb, out_slice};
+        // One workgroup per row; see layernorm.comp.
+        return RecordDispatch(pipe_layernorm, bufs, &pc, sizeof(pc),
+                              static_cast<uint32_t>(pc.outer_count), 1, 1);
+      }
+
+      case OpType::GroupNorm: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 3 && x.ndim != 4) return false;
+        const Tensor* w = out.inputs.size() > 1 ? out.inputs[1] : nullptr;
+        const Tensor* b = out.inputs.size() > 2 ? out.inputs[2] : nullptr;
+        BufSlice sx, sw = dummy_slice, sb = dummy_slice;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx) ||
+            (w && !PrepareBatchInput(*w, arena_storage, gpu_valid, &sw)) ||
+            (b && !PrepareBatchInput(*b, arena_storage, gpu_valid, &sb))) {
+          return false;
+        }
+        const int64_t num_groups = out.params.i[0];
+        if (num_groups <= 0 || x.shape[1] % num_groups != 0) return false;
+        const int64_t D2 = x.shape[2];
+        const int64_t D3 = (x.ndim == 4) ? x.shape[3] : 1;
+        struct GnPc {
+          int32_t count;
+          int32_t N, C, D2_, D3_;
+          int32_t num_groups;
+          int32_t c_per_group;
+          int32_t group_numel;
+          float eps;
+          int32_t has_w;
+          int32_t has_b;
+        } pc{static_cast<int32_t>(out.numel()),
+             static_cast<int32_t>(x.shape[0]), static_cast<int32_t>(x.shape[1]),
+             static_cast<int32_t>(D2), static_cast<int32_t>(D3),
+             static_cast<int32_t>(num_groups),
+             static_cast<int32_t>(x.shape[1] / num_groups),
+             static_cast<int32_t>((x.shape[1] / num_groups) * D2 * D3),
+             out.params.f[0], w ? 1 : 0, b ? 1 : 0};
+        BufSlice bufs[4] = {sx, sw, sb, out_slice};
+        // One workgroup per (n, group); see groupnorm.comp.
+        return RecordDispatch(pipe_groupnorm, bufs, &pc, sizeof(pc),
+                              static_cast<uint32_t>(pc.N * pc.num_groups), 1, 1);
+      }
+
+      case OpType::AvgPool2D: {
+        const Tensor& x = *out.inputs[0];
+        if (x.ndim != 4) return false;
+        BufSlice sx;
+        if (!PrepareBatchInput(x, arena_storage, gpu_valid, &sx)) return false;
+        struct AvgPoolPc {
+          int32_t count;
+          int32_t N, C, Hin, Win;
+          int32_t Hout, Wout;
+          int32_t kh, kw, sh, sw, ph, pw;
+        } pc{static_cast<int32_t>(out.numel()),
+             static_cast<int32_t>(x.shape[0]), static_cast<int32_t>(x.shape[1]),
+             static_cast<int32_t>(x.shape[2]), static_cast<int32_t>(x.shape[3]),
+             static_cast<int32_t>(out.shape[2]), static_cast<int32_t>(out.shape[3]),
+             static_cast<int32_t>(out.params.i[0]), static_cast<int32_t>(out.params.i[1]),
+             static_cast<int32_t>(out.params.i[2]), static_cast<int32_t>(out.params.i[3]),
+             static_cast<int32_t>(out.params.i[4]), static_cast<int32_t>(out.params.i[5])};
+        BufSlice bufs[2] = {sx, out_slice};
+        return RecordDispatch(pipe_avgpool2d, bufs, &pc, sizeof(pc),
+                              DivUp(static_cast<uint32_t>(pc.count), 256), 1, 1);
       }
 
       default:

@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InX { float X[]; };
+layout(std430, binding = 1) writeonly buffer OutY { float Y[]; };
+
+layout(push_constant) uniform Push {
+  int count;    // output elements
+  int axis;
+  int dim;      // input size along axis
+  int dims[4];   // input shape padded to 4 (missing dims = 1)
+  int strides[4];// input strides, contiguous row-major (elements)
+} pc;
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x);
+  if (i >= pc.count) return;
+  int rem = i;
+  int in_idx = 0;
+  for (int d = 3; d >= 0; --d) {
+    int c = (pc.dims[d] > 0) ? (rem % pc.dims[d]) : 0;
+    rem = (pc.dims[d] > 0) ? (rem / pc.dims[d]) : 0;
+    int ic = c;
+    if (d == pc.axis) ic = pc.dim - 1 - c;
+    in_idx += ic * pc.strides[d];
+  }
+  Y[i] = X[in_idx];
+}
