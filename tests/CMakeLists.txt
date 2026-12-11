@@ -47,6 +47,13 @@ target_compile_definitions(test_rmvpe PRIVATE
 )
 add_test(NAME rmvpe COMMAND test_rmvpe)
 
+add_executable(test_pitch test_pitch.cpp)
+target_link_libraries(test_pitch PRIVATE rvc_core)
+target_compile_definitions(test_pitch PRIVATE
+  RVC_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets"
+)
+add_test(NAME pitch COMMAND test_pitch)
+
 add_executable(test_synthesizer test_synthesizer.cpp)
 target_link_libraries(test_synthesizer PRIVATE rvc_core)
 target_compile_definitions(test_synthesizer PRIVATE

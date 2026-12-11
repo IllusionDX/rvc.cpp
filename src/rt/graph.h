@@ -52,6 +52,8 @@ class Graph {
   Tensor* ReLU(Tensor* x);
   Tensor* LeakyReLU(Tensor* x, float negative_slope = 0.01f);
   Tensor* GELU(Tensor* x);
+  Tensor* SiLU(Tensor* x);
+  Tensor* GLU(Tensor* x, int axis = 1);
   Tensor* Sigmoid(Tensor* x);
   Tensor* Tanh(Tensor* x);
   Tensor* Softmax(Tensor* x, int axis = -1);
@@ -78,6 +80,11 @@ class Graph {
                           int out_pad_w = 0, int dil_h = 1, int dil_w = 1, int groups = 1);
   Tensor* AvgPool2D(Tensor* x, int kernel_h, int kernel_w, int stride_h, int stride_w,
                     int pad_h = 0, int pad_w = 0);
+  Tensor* MaxPool2D(Tensor* x, int kernel_h, int kernel_w, int stride_h, int stride_w,
+                    int pad_h = 0, int pad_w = 0);
+  // Reduction over one axis; keepdims=0 drops the axis (ONNX ReduceMax/ReduceMean semantics).
+  Tensor* ReduceMax(Tensor* x, int axis);
+  Tensor* ReduceMean(Tensor* x, int axis, bool keepdims = false);
 
   // --- Recurrence ---
   // Batch-first GRU: x [B, T, I] -> out [B, T, D * H] where D = bidirectional ? 2 : 1.

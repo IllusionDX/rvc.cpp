@@ -142,7 +142,11 @@ add_library(rvc_core
   src/model/rvc_models.cpp
   src/model/retrieval_index.cpp
   src/models/hubert.cpp
+  src/models/pitch.cpp
   src/models/rmvpe.cpp
+  src/models/swiftf0.cpp
+  src/models/fcpe.cpp
+  src/models/crepe.cpp
   src/models/synthesizer.cpp
   src/pipeline/offline_pipeline.cpp
   src/pipeline/stream_engine.cpp

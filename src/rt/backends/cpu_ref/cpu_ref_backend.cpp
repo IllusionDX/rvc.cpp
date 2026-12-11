@@ -214,6 +214,7 @@ bool ExecUnary(Tensor& out, OpType op) {
       case OpType::ReLU: y = x > 0.0f ? x : 0.0f; break;
       case OpType::LeakyReLU: y = x > 0.0f ? x : x * p0; break;
       case OpType::GELU: y = 0.5f * x * (1.0f + std::erff(x * kInvSqrt2)); break;
+      case OpType::SiLU: y = x / (1.0f + std::exp(-x)); break;
       case OpType::Sigmoid: y = 1.0f / (1.0f + std::exp(-x)); break;
       case OpType::Tanh: y = std::tanh(x); break;
       default: break;
@@ -780,6 +781,133 @@ bool ExecGRU(Tensor& out) {
   return true;
 }
 
+bool ExecReduce(Tensor& out, bool is_max) {
+  const Tensor& x = *out.inputs[0];
+  const int64_t axis = out.params.i[0];
+  const int64_t keepdims = out.params.i[1];
+  const int64_t red = x.shape[axis];
+
+  int64_t out_dims[4] = {1, 1, 1, 1};
+  int64_t out_ndim = 0;
+  if (keepdims) {
+    for (int d = 0; d < x.ndim; ++d) out_dims[out_ndim++] = (d == axis) ? 1 : x.shape[d];
+  } else {
+    for (int d = 0; d < x.ndim; ++d) {
+      if (d != axis) out_dims[out_ndim++] = x.shape[d];
+    }
+  }
+  (void)out_ndim;
+
+  // Iterate input coordinates; map to output coordinates by dropping axis (or pinning to 0).
+  int64_t total = 1;
+  for (int d = 0; d < x.ndim; ++d) total *= x.shape[d];
+  int64_t strides[4] = {0, 0, 0, 0};
+  {
+    int64_t acc = 1;
+    for (int d = x.ndim - 1; d >= 0; --d) {
+      strides[d] = acc;
+      acc *= x.shape[d];
+    }
+  }
+  const float* xp = x.data_as<float>();
+  float* op = out.data_as<float>();
+
+  // Zero/one-fill outputs first (only valid because arena tensors are contiguous here).
+  const int64_t out_total = [&] {
+    int64_t t = 1;
+    for (int d = 0; d < out.ndim; ++d) t *= out.shape[d];
+    return t;
+  }();
+  for (int64_t i = 0; i < out_total; ++i) {
+    op[i] = is_max ? -std::numeric_limits<float>::infinity() : 0.0f;
+  }
+
+  for (int64_t idx = 0; idx < total; ++idx) {
+    int64_t coord[4] = {0, 0, 0, 0};
+    int64_t rem = idx;
+    for (int d = 0; d < x.ndim; ++d) {
+      coord[d] = rem / strides[d];
+      rem -= coord[d] * strides[d];
+    }
+    int64_t ocoord[4] = {0, 0, 0, 0};
+    int od = 0;
+    for (int d = 0; d < x.ndim; ++d) {
+      if (d == axis) {
+        if (keepdims) ocoord[od++] = 0;
+      } else {
+        ocoord[od++] = coord[d];
+      }
+    }
+    int64_t oidx = 0;
+    {
+      int64_t acc = 1;
+      for (int d = out.ndim - 1; d >= 0; --d) {
+        oidx += ocoord[d] * acc;
+        acc *= out.shape[d];
+      }
+    }
+    const float v = xp[idx];
+    if (is_max) {
+      if (v > op[oidx]) op[oidx] = v;
+    } else {
+      op[oidx] += v;
+    }
+  }
+  if (!is_max && red > 0) {
+    for (int64_t i = 0; i < out_total; ++i) op[i] /= static_cast<float>(red);
+  }
+  return true;
+}
+
+bool ExecGLU(Tensor& out) {
+  const Tensor& x = *out.inputs[0];
+  const int64_t axis = out.params.i[0];
+  const int64_t dims[4] = {x.ndim > 0 ? x.shape[0] : 1, x.ndim > 1 ? x.shape[1] : 1,
+                           x.ndim > 2 ? x.shape[2] : 1, x.ndim > 3 ? x.shape[3] : 1};
+  const int64_t half = dims[axis] / 2;
+  ForEachElement(out, [&](const int64_t c[4]) {
+    int64_t a[4] = {c[0], c[1], c[2], c[3]};
+    int64_t b[4] = {c[0], c[1], c[2], c[3]};
+    a[axis] = c[axis];
+    b[axis] = c[axis] + half;
+    const float gate = 1.0f / (1.0f + std::exp(-x.ReadF32At(b[0], b[1], b[2], b[3])));
+    out.WriteF32At(x.ReadF32At(a[0], a[1], a[2], a[3]) * gate, c[0], c[1], c[2], c[3]);
+  });
+  return true;
+}
+
+bool ExecMaxPool2D(Tensor& out) {
+  const Tensor& x = *out.inputs[0];
+  const int64_t kh = out.params.i[0], kw = out.params.i[1];
+  const int64_t sh = out.params.i[2], sw = out.params.i[3];
+  const int64_t ph = out.params.i[4], pw = out.params.i[5];
+
+  const int64_t N = x.shape[0], C = x.shape[1], Hin = x.shape[2], Win = x.shape[3];
+  const int64_t Hout = out.shape[2], Wout = out.shape[3];
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t c = 0; c < C; ++c) {
+      for (int64_t oh = 0; oh < Hout; ++oh) {
+        for (int64_t ow = 0; ow < Wout; ++ow) {
+          float best = neg_inf;
+          for (int64_t i = 0; i < kh; ++i) {
+            const int64_t ih = oh * sh - ph + i;
+            if (ih < 0 || ih >= Hin) continue;
+            for (int64_t j = 0; j < kw; ++j) {
+              const int64_t iw = ow * sw - pw + j;
+              if (iw < 0 || iw >= Win) continue;
+              best = std::max(best, x.ReadF32At(n, c, ih, iw));
+            }
+          }
+          out.WriteF32At(best, n, c, oh, ow);
+        }
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool CpuRefBackend::SupportsOp(OpType op) const {
@@ -812,6 +940,7 @@ bool CpuRefBackend::ExecuteOp(Tensor& out) {
     case OpType::ReLU:
     case OpType::LeakyReLU:
     case OpType::GELU:
+    case OpType::SiLU:
     case OpType::Sigmoid:
     case OpType::Tanh:
       return ExecUnary(out, out.op);
@@ -826,6 +955,10 @@ bool CpuRefBackend::ExecuteOp(Tensor& out) {
     case OpType::Conv2D: return ExecConv2D(out);
     case OpType::ConvTranspose2D: return ExecConvTranspose2D(out);
     case OpType::AvgPool2D: return ExecAvgPool2D(out);
+    case OpType::MaxPool2D: return ExecMaxPool2D(out);
+    case OpType::ReduceMax: return ExecReduce(out, true);
+    case OpType::ReduceMean: return ExecReduce(out, false);
+    case OpType::GLU: return ExecGLU(out);
     case OpType::GRU: return ExecGRU(out);
     default:
       return false;

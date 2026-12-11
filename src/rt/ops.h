@@ -55,6 +55,8 @@ enum class OpType : uint16_t {
   ReLU,
   LeakyReLU,
   GELU,
+  SiLU,
+  GLU,
   Sigmoid,
   Tanh,
   Softmax,
@@ -74,6 +76,9 @@ enum class OpType : uint16_t {
   Conv2D,
   ConvTranspose2D,
   AvgPool2D,
+  MaxPool2D,
+  ReduceMax,
+  ReduceMean,
 
   // Recurrence
   GRU,
@@ -139,6 +144,8 @@ inline const char* OpTypeName(OpType op) {
     case OpType::ReLU: return "ReLU";
     case OpType::LeakyReLU: return "LeakyReLU";
     case OpType::GELU: return "GELU";
+    case OpType::SiLU: return "SiLU";
+    case OpType::GLU: return "GLU";
     case OpType::Sigmoid: return "Sigmoid";
     case OpType::Tanh: return "Tanh";
     case OpType::Softmax: return "Softmax";
@@ -152,6 +159,9 @@ inline const char* OpTypeName(OpType op) {
     case OpType::Conv2D: return "Conv2D";
     case OpType::ConvTranspose2D: return "ConvTranspose2D";
     case OpType::AvgPool2D: return "AvgPool2D";
+    case OpType::MaxPool2D: return "MaxPool2D";
+    case OpType::ReduceMax: return "ReduceMax";
+    case OpType::ReduceMean: return "ReduceMean";
     case OpType::GRU: return "GRU";
   }
   return "Unknown";

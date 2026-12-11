@@ -14,7 +14,7 @@
 #include "dsp/audio_post.h"
 #include "model/retrieval_index.h"
 #include "models/hubert.h"
-#include "models/rmvpe.h"
+#include "models/pitch.h"
 #include "models/synthesizer.h"
 #include "pipeline/stream_engine.h"
 #include "rt/backend.h"
@@ -27,7 +27,7 @@ struct rvc_context {
   rvc_model_config_t config;
   std::unique_ptr<rvc::rt::Backend> backend;
   rvc::models::HubertModel hubert;
-  rvc::models::RmvpeModel rmvpe;
+  std::unique_ptr<rvc::models::IPitchEstimator> pitch;
   rvc::models::SynthesizerModel synthesizer;
   rvc::RetrievalIndex retrieval;
   std::string last_error;
@@ -63,6 +63,18 @@ rvc::rt::BackendKind ToRtBackend(rvc_backend_kind_t k) {
     case RVC_BACKEND_AUTO:
     default:
       return rvc::rt::BackendKind::Auto;
+  }
+}
+
+rvc::models::PitchMethod ToPitchMethod(rvc_f0_method_t m) {
+  switch (m) {
+    case RVC_F0_SWIFTF0: return rvc::models::PitchMethod::SwiftF0;
+    case RVC_F0_FCPE: return rvc::models::PitchMethod::Fcpe;
+    case RVC_F0_CREPE_TINY: return rvc::models::PitchMethod::CrepeTiny;
+    case RVC_F0_CREPE_FULL: return rvc::models::PitchMethod::CrepeFull;
+    case RVC_F0_RMVPE:
+    default:
+      return rvc::models::PitchMethod::Rmvpe;
   }
 }
 
@@ -120,11 +132,12 @@ bool RunRvcPipeline16k(rvc_context_t* ctx, const float* pcm_16k, size_t n_16k,
                             static_cast<int>(features.shape[2]), p.index_rate, /*k=*/8);
   }
 
-  // 4. RMVPE F0 extraction (100 Hz) + median filter + pitch shift + voiceless protect
+  // 4. Pitch estimation (100 Hz) + median filter + pitch shift + voiceless protect
   std::vector<float> f0_100hz;
   if (ctx->config.use_f0) {
-    if (!ctx->rmvpe.EstimateF0(filtered.data(), filtered.size(), *ctx->backend, &f0_100hz, 0.03f,
-                               err)) {
+    const float pitch_threshold = ctx->pitch ? ctx->pitch->default_threshold() : 0.03f;
+    if (!ctx->pitch->EstimateF0(filtered.data(), filtered.size(), *ctx->backend, &f0_100hz,
+                                pitch_threshold, err)) {
       return false;
     }
     if (p.filter_radius >= 1.0f) {
@@ -299,11 +312,21 @@ rvc_status_t rvc_create(const rvc_model_config_t* cfg, rvc_context_t** out_ctx) 
     }
   }
 
-  if (cfg->use_f0 && cfg->rmvpe_path && cfg->rmvpe_path[0] != '\0') {
-    if (!ctx->rmvpe.Load(cfg->rmvpe_path, rvc::models::RmvpeConfig{}, cast_f32, &err)) {
-      ctx->last_error = std::string("failed to load RMVPE '") + cfg->rmvpe_path + "': " + err;
-      SetThreadError(ctx->last_error);
-      return RVC_ERR_IO;
+  if (cfg->use_f0) {
+    // pitch_path wins; rmvpe_path is the legacy alias for RVC_F0_RMVPE.
+    const char* pitch_path = (cfg->pitch_path && cfg->pitch_path[0] != '\0')
+                                 ? cfg->pitch_path
+                                 : cfg->rmvpe_path;
+    if (pitch_path && pitch_path[0] != '\0') {
+      const auto method = ToPitchMethod(cfg->f0_method);
+      ctx->pitch = rvc::models::CreatePitchEstimator(method, pitch_path, cast_f32, &err);
+      if (!ctx->pitch) {
+        ctx->last_error = std::string("failed to load pitch estimator '") +
+                          rvc::models::PitchMethodName(method) + "' from '" + pitch_path +
+                          "': " + err;
+        SetThreadError(ctx->last_error);
+        return RVC_ERR_IO;
+      }
     }
   }
 
@@ -347,8 +370,8 @@ rvc_status_t rvc_convert_buffer(rvc_context_t* ctx, const float* input_pcm, size
   *out_sample_rate = 0;
 
   if (!ctx->hubert.loaded() || !ctx->synthesizer.loaded() ||
-      (ctx->config.use_f0 && !ctx->rmvpe.loaded())) {
-    ctx->last_error = "required models (hubert, synthesizer, and rmvpe if use_f0=1) are not loaded";
+      (ctx->config.use_f0 && (!ctx->pitch || !ctx->pitch->loaded()))) {
+    ctx->last_error = "required models (hubert, synthesizer, and pitch estimator if use_f0=1) are not loaded";
     return RVC_ERR_INVALID_ARG;
   }
 
@@ -426,7 +449,7 @@ rvc_status_t rvc_stream_push(rvc_stream_t* stream, const float* input_pcm, size_
   if (!stream || !stream->ctx || !stream->engine || !input_pcm) return RVC_ERR_INVALID_ARG;
   rvc_context_t* ctx = stream->ctx;
   if (!ctx->hubert.loaded() || !ctx->synthesizer.loaded() ||
-      (ctx->config.use_f0 && !ctx->rmvpe.loaded())) {
+      (ctx->config.use_f0 && (!ctx->pitch || !ctx->pitch->loaded()))) {
     ctx->last_error = "required models are not loaded for streaming";
     return RVC_ERR_INVALID_ARG;
   }

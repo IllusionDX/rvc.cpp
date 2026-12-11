@@ -579,6 +579,7 @@ bool ExecUnaryFast(Tensor& out, OpType op) {
       case OpType::ReLU: dst[i] = x > 0.0f ? x : 0.0f; break;
       case OpType::LeakyReLU: dst[i] = x > 0.0f ? x : x * p0; break;
       case OpType::GELU: dst[i] = 0.5f * x * (1.0f + std::erff(x * kInvSqrt2)); break;
+      case OpType::SiLU: dst[i] = x / (1.0f + std::exp(-x)); break;
       case OpType::Sigmoid: dst[i] = 1.0f / (1.0f + std::exp(-x)); break;
       case OpType::Tanh: dst[i] = std::tanh(x); break;
       case OpType::Scale: dst[i] = x * p0; break;
@@ -671,6 +672,7 @@ bool CpuNeonBackend::ExecuteOp(Tensor& out) {
     case OpType::ReLU:
     case OpType::LeakyReLU:
     case OpType::GELU:
+    case OpType::SiLU:
     case OpType::Sigmoid:
     case OpType::Tanh:
     case OpType::Scale:
