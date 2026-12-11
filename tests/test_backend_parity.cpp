@@ -262,7 +262,7 @@ int main() {
   if (VulkanBackend::IsAvailable()) {
     RunBackendSuite(BackendKind::Vulkan);
   } else {
-    std::printf("SKIP vulkan parity (unavailable)\n");
+    std::printf("SKIP vulkan parity (unavailable): %s\n", VulkanBackend::UnavailableError());
   }
 #endif
   if (CudaBackend::IsAvailable()) {

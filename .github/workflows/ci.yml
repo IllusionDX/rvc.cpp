@@ -29,6 +29,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Vulkan SDK (macOS, KosmicKrisp on macOS 26)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          SDK_VERSION=1.4.363.1
+          curl -L -o vulkansdk.zip "https://sdk.lunarg.com/sdk/download/${SDK_VERSION}/mac/vulkansdk-macos-${SDK_VERSION}.zip"
+          unzip -q vulkansdk.zip
+          vulkansdk-macOS-${SDK_VERSION}.app/Contents/MacOS/vulkansdk-macOS-${SDK_VERSION} \
+            --root "$HOME/VulkanSDK" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.ios
+          echo "VULKAN_SDK=$HOME/VulkanSDK/macOS" >> "$GITHUB_ENV"
+          # KosmicKrisp is the portability driver on Apple Silicon; fall back to any ICD the SDK ships.
+          ICD=$(find "$HOME/VulkanSDK/macOS" -name 'KosmicKrisp_icd.json' -o -name 'MoltenVK_icd.json' | head -1)
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
